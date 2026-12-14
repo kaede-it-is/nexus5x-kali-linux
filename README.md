@@ -77,7 +77,8 @@ harmless backlight-driver warning.
 | Sensors (accelerometer, etc.) | ❌ | No driver |
 | Battery gauge | ✅ | Read-only PMI8994 fuel gauge (patch 0027); reports charge level and battery status |
 | Charging indicator | ⚠️ | The phone charges, but there is no charger/USB power-supply driver, so Phosh shows no charging mark |
-| RTC | ❌ | Clock starts in 1970 until NTP syncs |
+| Clock / time | ✅ | `systemd-timesyncd` sets it once the network is up; `fake-hwclock` restores the last known time across reboots, so date and time are normally correct |
+| RTC hardware | ❌ | No RTC driver; early boot or completely offline time can be wrong |
 | IOMMU | ❌ | Display and GPU use a contiguous carveout instead |
 
 Known intermittent issue: on roughly one boot in six the RPM/SMD firmware does
@@ -524,8 +525,9 @@ Install `/etc/sudoers.d/90-local-path`, or add a link:
 sudo ln -sf /usr/local/bin/wifi-monitor /usr/local/sbin/wifi-monitor
 ```
 
-**`apt` complains about dates in 1970.** There is no RTC. Wait for
-`systemd-timesyncd` after Wi-Fi connects, or set the clock manually.
+**`apt` complains about dates in 1970.** The clock has not synced yet. Wait for
+`systemd-timesyncd` after the network connects, or set the time manually.
+`fake-hwclock` normally restores the last known time at boot.
 
 **The menu disappears after booting Android.** Android's `flash_recovery`
 service restored the stock recovery. Reinstall with `--patch-boot`.

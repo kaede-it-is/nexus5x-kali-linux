@@ -18,7 +18,8 @@ the same kernel:
 |---|---|
 | 6.12.112 LTS, all 6 cores, cpufreq, thermal | Modem / calls / SMS / LTE |
 | MDP5 + DSI panel, framebuffer console, backlight | Bluetooth, audio, camera, sensors |
-| Synaptics S3320 touch (10 fingers); PMI8994 battery gauge | Charging status indicator, RTC |
+| Synaptics S3320 touch (10 fingers); PMI8994 battery gauge | Charging status indicator |
+| Correct time and date (NTP + `fake-hwclock`) | RTC hardware (so time can be wrong before the network is up) |
 | USB host (sticks, keyboards, mice) and USB gadget (BadUSB HID, RNDIS/ECM/NCM, mass storage, serial) | IOMMU (GPU can read all RAM) |
 | Wi-Fi QCA6174 (2.4/5 GHz, WPA2) over PCIe; monitor mode | Hardware video decode |
 | Adreno 418 via `drm/msm` (Mesa needs the A418 patch) | |
@@ -353,10 +354,10 @@ not available. Two ways in:
 4. Wi-Fi: `sudo nmtui` (or `sudo nmcli device wifi connect SSID password ...`).
 5. `sudo apt update && sudo apt install <tools>`.
 
-The clock starts in 1970 (no RTC) and is corrected by `systemd-timesyncd`
-once Wi-Fi is up. `fake-hwclock` keeps the last known time across reboots, so
-apt usually sees a sane date even before the sync. If apt complains about
-dates, wait for the sync or set the clock manually.
+The phone has no RTC hardware, but the clock still shows the correct date and
+time: `systemd-timesyncd` sets it once the network is up, and `fake-hwclock`
+restores the last known time across reboots. If `apt` complains about dates,
+wait for the sync or set the clock manually with `sudo date -s ...`.
 
 ### Verified on hardware
 
