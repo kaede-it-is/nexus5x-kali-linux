@@ -30,9 +30,13 @@ Tested hardware: Nexus 5X `rev_1.0` (LGH791), bootloader `BHZ32c`, Android
 
 ## Screenshots
 
-| Lomiri on the phone | Ubuntu desktop over USB |
+| Kali (Phosh) on the phone | Lomiri on the phone |
 |:---:|:---:|
-| <img src="screenshots/lomiri-demo.gif" width="300"> | <img src="screenshots/vnc-desktop.png" width="520"> |
+| <img src="screenshots/kali-phosh-home.png" width="280"> | <img src="screenshots/lomiri-demo.gif" width="300"> |
+
+| Ubuntu desktop over USB |
+|:---:|
+| <img src="screenshots/vnc-desktop.png" width="720"> |
 
 | Ubuntu 26.04 (`fastfetch`) | Status screen | BusyBox shell |
 |:---:|:---:|:---:|
