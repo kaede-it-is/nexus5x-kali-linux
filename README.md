@@ -1,15 +1,10 @@
-# Mainline Linux 6.12 on the LG Nexus 5X
+# Kali Linux on the LG Nexus 5X (mainline 6.12)
 
-A clean, upstream-based Linux 6.12 kernel and boot setup for the LG Nexus 5X
-(`bullhead`, Qualcomm MSM8992 / Snapdragon 808), with three things it can run
-on top of it:
-
-- a small BusyBox system that boots to a console on the phone's own screen;
-- Ubuntu 26.04.1 LTS, either in RAM or as a full desktop whose disk lives on
-  the PC and is served over the USB cable;
-- a native Kali Rolling arm64 system on a USB stick or SD card, with Phosh,
-  the wireless/NetHunter tools, BadUSB and Waydroid, while Android 8.1 stays
-  installed in internal storage.
+A mainline Linux 6.12 kernel and boot setup that turns the LG Nexus 5X
+(`bullhead`, Qualcomm MSM8992 / Snapdragon 808) into a native arm64 Kali
+machine. Kali Rolling runs from a USB stick, USB SSD or SD card in a USB
+reader, with Phosh on the phone's own panel, the wireless and USB attack
+tools, BadUSB and Waydroid. Android 8.1 stays installed in internal storage.
 
 A volume-key boot menu in the `recovery` partition chooses between Kali,
 Android and recovery tools. Nothing in the normal path is flashed: `fastboot
@@ -30,21 +25,20 @@ Tested hardware: Nexus 5X `rev_1.0` (LGH791), bootloader `BHZ32c`, Android
 
 ## Screenshots
 
-| Kali (Phosh) on the phone | Lomiri on the phone |
+| Kali with Phosh on the phone | Console on the panel |
 |:---:|:---:|
-| <img src="screenshots/kali-phosh-home.png" width="280"> | <img src="screenshots/lomiri-demo.gif" width="300"> |
+| <img src="screenshots/kali-phosh-home.png" width="280"> | <img src="screenshots/shell.png" width="280"> |
 
-| Ubuntu desktop over USB |
-|:---:|
-| <img src="screenshots/vnc-desktop.png" width="720"> |
+| Kernel status screen | CPU information |
+|:---:|:---:|
+| <img src="screenshots/status.png" width="280"> | <img src="screenshots/cpuinfo.png" width="280"> |
 
-| Ubuntu 26.04 (`fastfetch`) | Status screen | BusyBox shell |
-|:---:|:---:|:---:|
-| <img src="screenshots/ubuntu.png" width="240"> | <img src="screenshots/status.png" width="240"> | <img src="screenshots/shell.png" width="240"> |
+| All six cores in `top` | `touchtest`, two fingers |
+|:---:|:---:|
+| <img src="screenshots/top.png" width="280"> | <img src="screenshots/touchtest.png" width="280"> |
 
-| `/proc/cpuinfo` | `top`, per-core | `touchtest` |
-|:---:|:---:|:---:|
-| <img src="screenshots/cpuinfo.png" width="240"> | <img src="screenshots/top.png" width="240"> | <img src="screenshots/touchtest.png" width="240"> |
+The screenshots are read straight from the phone's framebuffer. The status
+trace is a harmless backlight-driver warning.
 
 ## What works
 
@@ -60,12 +54,11 @@ Tested hardware: Nexus 5X `rev_1.0` (LGH791), bootloader `BHZ32c`, Android
 | GPU | ⚠️ | Adreno 418 via mainline `drm/msm` + patched Mesa/freedreno, OpenGL ES 3.1, capped at 300 MHz; no IOMMU |
 | Wi-Fi | ✅ | Internal QCA6174 over PCIe with mainline `ath10k`, 2.4/5 GHz, WPA2, DHCP |
 | USB network | ✅ | ConfigFS NCM gadget; `telnet 172.16.42.1` from the PC |
-| USB host | ✅ | Keyboard and mouse through a USB-C OTG adapter (FUSB301 + PMI8994 OTG boost) |
+| USB host | ✅ | Keyboard, mouse and Wi-Fi adapters through a USB-C OTG adapter (FUSB301 + PMI8994 OTG boost) |
 | Temperature sensors | ✅ | 13 TSENS zones, calibrated from factory fuses |
 | Thermal throttling | ✅ | Mainline thermal core with cpufreq and GPU devfreq cooling |
 | Reboot to bootloader | ✅ | No button combo needed; `reboot-to bootloader` |
 | eMMC / pstore | ✅ | Read-only; only the `vendor` partition is mounted, for Wi-Fi calibration |
-| Ubuntu userspace | ✅ | Ubuntu Base 26.04.1 in RAM, or a full XFCE/Lomiri desktop over NBD |
 | Kali userspace | ✅ | Kali Rolling on USB/SD, Phosh, wireless tools, BadUSB, Waydroid |
 | Android apps | ⚠️ | Waydroid (Android 11 container), not the stock Android system |
 | Bluetooth | ❌ | No driver |
@@ -87,10 +80,10 @@ matching `-keep` image, which leaves the panel state the bootloader set up.
 - LG Nexus 5X (`bullhead`), bootloader unlocked.
 - A Linux PC with `adb` and `fastboot`.
 - A USB-C data cable.
-- For Kali on removable media: a USB stick/SSD, or an SD card in a USB-C
-  reader, plus a USB-C OTG adapter. A powered USB-C hub is recommended so the
-  storage and a Wi-Fi adapter (or keyboard) can be connected at the same time.
-- The phone has **no microSD slot** and only one USB-C port.
+- A USB stick/SSD, or an SD card in a USB-C reader, for the Kali root.
+- A USB-C OTG adapter. A powered USB-C hub is recommended so the Kali medium
+  and an external Wi-Fi adapter (or keyboard) can be connected at the same
+  time. The phone has **no microSD slot** and only one USB-C port.
 
 Check the board revision before choosing images:
 
@@ -99,9 +92,9 @@ adb reboot bootloader
 fastboot getvar version-hardware   # rev_1.0 -> rev-10, rev_1.01 -> rev-101
 ```
 
-## 1. Build the kernel and boot image
+## 1. Build the kernel and Kali boot images
 
-Debian/Ubuntu host packages:
+Packages for a Debian-based build host:
 
 ```sh
 sudo apt install build-essential gcc-aarch64-linux-gnu bc flex bison \
@@ -115,18 +108,18 @@ Build everything:
 ./scripts/build-kernel.sh         # applies patches/ and builds the kernel
 ./scripts/build-busybox.sh
 ./scripts/build-initramfs.sh
-./scripts/build-bootimg.sh        # out/boot-rev-10.img, boot-rev-101.img, -keep variants
+./scripts/build-kali-bootimg.sh   # Kali images for USB/SD, NBD and the dual-boot menu
 ```
 
-Outputs:
+Kali boot images:
 
 | File | Purpose |
 |---|---|
-| `out/boot-rev-10.img` | Ubuntu/BusyBox, rev_1.0 |
-| `out/boot-rev-10-keep.img` | Same, but keeps the bootloader's panel state |
-| `out/boot-rev-101.img` | Ubuntu/BusyBox, rev_1.01 |
-| `out/boot-rev-101-keep.img` | Same for rev_1.01 |
-| `out/boot-ubuntu-rev-*.img` | Root filesystem served from the PC over NBD |
+| `out/boot-kali-rev-10.img` | Kali from USB/SD, rev_1.0 |
+| `out/boot-kali-rev-10-keep.img` | Same, but keeps the bootloader's panel state |
+| `out/boot-kali-rev-10-nbd.img` | Kali root filesystem served by the PC over USB |
+| `out/boot-kali-rev-10-dualboot-keep.img` | Menu for the `recovery` partition |
+| `out/boot-kali-rev-101-*.img` | The same set for rev_1.01 boards |
 
 The kernel must stay below LK's load window
 (`0x80000..0x1e00000`, about 29.5 MiB). `build-kernel.sh` prints the size and
@@ -138,52 +131,7 @@ To try the same kernel in QEMU first:
 ./scripts/run-qemu.sh
 ```
 
-## 2. Boot it without flashing
-
-```sh
-fastboot boot out/boot-rev-10.img
-```
-
-The phone shows a console on its panel. The USB cable also carries a network
-link; from the PC:
-
-```sh
-telnet 172.16.42.1
-```
-
-`conspy 1` mirrors and types into the phone's console from that session.
-
-If the panel stays black or frozen on the Google logo, hold Power for about
-ten seconds, then boot the `-keep` image for the same board. If that still
-fails, it is the RPM/SMD boot issue described above; power-cycle and retry.
-
-## 3. Ubuntu userspace
-
-With the phone booted from `out/boot-rev-*.img` and connected to the PC:
-
-```sh
-tools/ubuntu/ubuntu-on-phone.sh     # Ubuntu Base into RAM, SSH, clock, apt proxy
-tools/ubuntu/ssh-phone.sh           # log in
-tools/ubuntu/ssh-phone.sh screen    # mirror the panel
-```
-
-Ubuntu lives in a tmpfs on the phone and disappears on reboot. The PC side
-keeps a small HTTP proxy for `apt`, so the phone does not need working Wi-Fi.
-
-To run a full Ubuntu desktop, put a disk image on the PC and boot the NBD
-image instead:
-
-```sh
-tools/ubuntu/nbd-root.sh
-tools/ubuntu/nbd-install.sh
-tools/ubuntu/desktop-setup.sh
-tools/ubuntu/nexus5x-desktop.sh
-```
-
-`nexus5x-desktop.sh` boots the phone, serves the disk over NBD and opens the
-desktop in the PC's browser at `http://172.16.42.1:6080`.
-
-## 4. Kali from USB or SD card
+## 2. Boot Kali from USB or SD card
 
 Kali gets its own arm64 root filesystem on removable media. Android and its
 partitions are not touched. Full details, including the hand-off logic and
@@ -194,7 +142,7 @@ recovery notes, are in [KALI.md](KALI.md).
 Host packages:
 
 ```sh
-# Debian / Ubuntu
+# Debian-based distributions
 sudo apt install debootstrap qemu-user-static binfmt-support parted
 
 # Arch
@@ -231,6 +179,10 @@ When `fastboot` prints `Booting OKAY`, unplug the PC and connect the USB-C OTG
 adapter with the Kali stick, SD reader or USB disk. The initramfs waits up to
 five minutes for a `KALI_ROOT` filesystem and shows the countdown on screen.
 
+If no `KALI_ROOT` medium is found, the initramfs falls back to the BusyBox
+console and the USB network, so the kernel can still be checked with
+`telnet 172.16.42.1`.
+
 ### First login
 
 With a powered hub, log in on the phone's console as `kali` / `kali`.
@@ -259,11 +211,34 @@ sudo apt update
 sudo systemctl status kali-firstboot
 ```
 
-Phosh 0.59 starts automatically on `tty1`; there is no lock screen. The image
-also runs the same kernel as the console system, so the wireless tools and USB
-gadgets work natively.
+Phosh 0.59 starts automatically on `tty1`; there is no lock screen. The Kali
+system runs the same kernel as the console system, so the wireless tools and
+USB gadgets work natively.
 
-## 5. Dual boot with Android
+### Prebuilt Kali image
+
+A prebuilt Kali Rolling image can be published on the Releases page. It is a
+bare ext4 filesystem labelled `KALI_ROOT` with Kali 2026.4, Phosh, the
+wireless/USB tools, the kernel modules and the QCA6174/Adreno firmware.
+
+Do not trust an image that was booted on a phone unless it has been audited.
+It will contain NetworkManager state, a machine-id, journals and possibly a
+Wi-Fi key:
+
+```sh
+./scripts/check-release-secrets.sh out/kali-bullhead.img
+```
+
+Write a published image with:
+
+```sh
+cat kali-rootfs.img.zst.part* | zstd -dc |
+  sudo dd of=/dev/sdX bs=4M status=progress conv=fsync
+```
+
+See [PUBLISHING.md](PUBLISHING.md) for the release and secret-audit procedure.
+
+## 3. Dual boot with Android
 
 Layout:
 
@@ -341,7 +316,7 @@ patched Android boot image and puts the menu in `recovery`. Use
 `--keep-userdata` to avoid the wipe, and `--factory FILE.zip` for an offline
 copy.
 
-## 6. Android apps with Waydroid
+## 4. Android apps with Waydroid
 
 Android 8.1 itself cannot run on a kernel newer than 3.10 on this phone. The
 closed vendor HALs (KGSL, camera, modem/RIL, `ion`) are compiled against the
@@ -364,7 +339,7 @@ an empty file named `KALI_WAYDROID` on the Kali root filesystem.
 Limits: no telephony or SMS (no RIL), no camera, software-rendered 3D through
 freedreno, and 2 GB of RAM is tight. Close apps and keep zram enabled.
 
-## 7. Wi-Fi monitor mode and injection
+## 5. Wi-Fi monitor mode and injection
 
 Use these tools only on networks you own or have written permission to test.
 
@@ -441,7 +416,7 @@ sudo wifi-monitor perms
 Do not start monitor mode over the same Wi-Fi link you are using for SSH; it
 disconnects. Use the USB/telnet console or a local terminal.
 
-## 8. BadUSB and USB gadgets
+## 6. BadUSB and USB gadgets
 
 The kernel exposes ConfigFS gadget functions, so the phone can act as a
 keyboard, network adapter, serial port or storage device for another computer.
@@ -459,7 +434,7 @@ the script ends. Add `--keep` to leave it attached. See
 
 Related helpers: `usb-gadget`, `usb-net`.
 
-## 9. Releases and prebuilt images
+## 7. Releases and prebuilt images
 
 Prebuilt boot images and their checksums are published on the repository's
 **Releases** page:
@@ -486,14 +461,6 @@ cat kali-rootfs.img.zst.part* | zstd -dc |
   sudo dd of=/dev/sdX bs=4M status=progress conv=fsync
 ```
 
-Do not publish an image that has been booted on a phone without auditing it
-first. It will contain NetworkManager state, a machine-id, journals and
-possibly a Wi-Fi key:
-
-```sh
-./scripts/check-release-secrets.sh out/kali-bullhead.img
-```
-
 See [PUBLISHING.md](PUBLISHING.md) for the full release procedure.
 
 ## Repository layout
@@ -509,7 +476,7 @@ See [PUBLISHING.md](PUBLISHING.md) for the full release procedure.
 | `overlay/` | Files installed into the Kali rootfs: `wifi-monitor`, `airmon-ng`, `badusb`, Waydroid, sudoers |
 | `drivers-wifi/` | Vendored RTL8188EU and RTL8192EU driver sources |
 | `scripts/` | Fetch, build, image, dual-boot, Kali and release helpers |
-| `tools/` | Ubuntu, Kali NBD, Lomiri, Mesa, CPR, touchtest and framebuffer tools |
+| `tools/` | Kali/NBD, CPR, touchtest, framebuffer and demo helpers |
 | `screenshots/` | Images used in this README |
 | `.github/` | Bug-report issue template |
 | `KALI.md` | Detailed Kali, dual-boot, TWRP, wireless and Waydroid guide |
@@ -558,10 +525,10 @@ Close apps before starting the container and keep zram enabled.
 
 ## Credits and license
 
-This project builds on the Linux kernel, BusyBox, Ubuntu, Kali Linux, Mesa,
-Waydroid and the wider arm64 mainline community. Some MSM8994 patches were
-adapted from the `oneplus2-mainline` work (GPL-2.0); every value was checked
-against the Nexus 5X's own 3.10 kernel source.
+This project builds on the Linux kernel, BusyBox, Kali Linux, Mesa, Waydroid
+and the wider arm64 mainline community. Some MSM8994 patches were adapted from
+the `oneplus2-mainline` work (GPL-2.0); every value was checked against the
+Nexus 5X's own 3.10 kernel source.
 
 The project is licensed under **GPL-2.0-only**; see [LICENSE](LICENSE). Kernel
 patches keep their GPL-2.0 license. The vendored Realtek drivers are GPL-2.0;
