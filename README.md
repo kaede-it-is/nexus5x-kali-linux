@@ -45,10 +45,6 @@ Tested hardware: Nexus 5X `rev_1.0` (LGH791), bootloader `BHZ32c`, Android
 |:---:|:---:|
 | <img src="screenshots/cpuinfo.png" width="280"> | <img src="screenshots/top.png" width="280"> |
 
-| `touchtest`, two fingers |
-|:---:|
-| <img src="screenshots/touchtest.png" width="280"> |
-
 The console screenshots are read from the phone's framebuffer; the Kali
 screenshots are from Phosh running on the device. The status trace is a
 harmless backlight-driver warning.
@@ -79,7 +75,8 @@ harmless backlight-driver warning.
 | Audio | ❌ | No ASoC/WCD9330 driver |
 | Camera | ❌ | No driver |
 | Sensors (accelerometer, etc.) | ❌ | No driver |
-| Battery gauge / charging control | ❌ | No fuel-gauge or charger driver |
+| Battery gauge | ✅ | Read-only PMI8994 fuel gauge (patch 0027); reports charge level and status |
+| Charging control | ❌ | No charger driver; charging is not managed by Linux |
 | RTC | ❌ | Clock starts in 1970 until NTP syncs |
 | IOMMU | ❌ | Display and GPU use a contiguous carveout instead |
 
