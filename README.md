@@ -75,8 +75,8 @@ harmless backlight-driver warning.
 | Audio | ❌ | No ASoC/WCD9330 driver |
 | Camera | ❌ | No driver |
 | Sensors (accelerometer, etc.) | ❌ | No driver |
-| Battery gauge | ✅ | Read-only PMI8994 fuel gauge (patch 0027); reports charge level and status |
-| Charging control | ❌ | No charger driver; charging is not managed by Linux |
+| Battery gauge | ✅ | Read-only PMI8994 fuel gauge (patch 0027); reports charge level and battery status |
+| Charging indicator | ⚠️ | The phone charges, but there is no charger/USB power-supply driver, so Phosh shows no charging mark |
 | RTC | ❌ | Clock starts in 1970 until NTP syncs |
 | IOMMU | ❌ | Display and GPU use a contiguous carveout instead |
 

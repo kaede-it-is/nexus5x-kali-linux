@@ -18,7 +18,7 @@ the same kernel:
 |---|---|
 | 6.12.112 LTS, all 6 cores, cpufreq, thermal | Modem / calls / SMS / LTE |
 | MDP5 + DSI panel, framebuffer console, backlight | Bluetooth, audio, camera, sensors |
-| Synaptics S3320 touch (10 fingers); PMI8994 battery gauge | Charger control, RTC |
+| Synaptics S3320 touch (10 fingers); PMI8994 battery gauge | Charging status indicator, RTC |
 | USB host (sticks, keyboards, mice) and USB gadget (BadUSB HID, RNDIS/ECM/NCM, mass storage, serial) | IOMMU (GPU can read all RAM) |
 | Wi-Fi QCA6174 (2.4/5 GHz, WPA2) over PCIe; monitor mode | Hardware video decode |
 | Adreno 418 via `drm/msm` (Mesa needs the A418 patch) | |
@@ -893,9 +893,10 @@ ramdisk/cmdline while swapping the kernel. Only `boot` changes; `system`,
   `sudo systemctl mask run-rpc_pipefs.mount`.
 - With the stick in host mode the USB network gadget is unavailable; the only
   ways in are the phone's console (USB keyboard via hub) or Wi-Fi/ssh.
-- No charger control: the PMI8994 fuel gauge reports battery charge level and
-  status (patch 0027), but Linux does not manage charging. Keep it on a
-  powered hub for long sessions.
+- The PMI8994 fuel gauge is read-only (patch 0027) and reports the charge level
+  and battery status. Charging itself works, but there is no charger/USB
+  power-supply driver, so Phosh shows no charging mark. Keep it on a powered
+  hub for long sessions.
 - Internal `ath10k` monitor mode works, but injection is firmware-limited; use
   a USB Wi-Fi adapter (`ath9k_htc`/AR9271 is the safest) on the OTG port for
   injection-heavy work. Both the driver modules and the usual firmware
