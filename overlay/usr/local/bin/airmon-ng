@@ -1,0 +1,56 @@
+#!/bin/bash
+# airmon-ng wrapper for the Nexus 5X radios.
+#
+# - The Realtek vendor drivers (8188eu/8192eu) create a monitor *vif* that is
+#   an injection-only dummy: it reports "monitor" but never receives frames.
+#   airmon-ng would use that vif, so airodump-ng/wifite then scan nothing.
+#   For these drivers switch the primary interface with wifi-monitor instead.
+# - For mac80211 (ath10k/QCA6174, ath9k_htc) release the interface from
+#   NetworkManager/wpa_supplicant before airmon-ng changes the type; otherwise
+#   the supplicant re-opens it or pins the radio to its old channel.
+#
+# Everything else (check, kill, list, ...) is passed to the real script.
+#
+# wifi-monitor keeps the primary interface name for Realtek adapters, so print
+# an airmon-ng-style result line for wifite, whose parser expects
+# "(mac80211 monitor mode vif enabled ... on <iface>)".
+set -u
+
+REAL=/usr/sbin/airmon-ng
+[ -x "$REAL" ] || REAL=/usr/bin/airmon-ng
+[ -x "$REAL" ] || { echo "airmon-ng: real airmon-ng not found" >&2; exit 1; }
+
+iface=${2:-}
+case "${1:-}" in
+start|stop)
+	[ -n "$iface" ] || exec "$REAL" "$@"
+
+	# "airmon-ng stop wlan1mon" also has to work for a Realtek primary
+	# interface, which keeps its name but may have been addressed with the
+	# conventional "mon" suffix.
+	base=$iface
+	case "$iface" in
+	*mon) [ -d "/sys/class/net/${iface%mon}" ] && base=${iface%mon} ;;
+	esac
+
+	drv=$(basename "$(readlink -f "/sys/class/net/$base/device/driver" 2>/dev/null)" 2>/dev/null)
+	case "$drv" in
+	8188eu|8192eu)
+		if [ "$1" = start ]; then
+			/usr/local/bin/wifi-monitor start "$base" "${3:-1}" || exit 1
+			echo "(mac80211 monitor mode vif enabled for $base on $base)"
+		else
+			/usr/local/bin/wifi-monitor stop "$base" || exit 1
+			echo "(mac80211 monitor mode vif disabled for $base)"
+		fi
+		exit 0
+		;;
+	esac
+
+	/usr/local/bin/wifi-monitor release "$base" >/dev/null 2>&1 || true
+	exec "$REAL" "$@"
+	;;
+*)
+	exec "$REAL" "$@"
+	;;
+esac

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Waydroid
+Comment=Android apps on the 6.12 kernel
+Exec=waydroid show-full-ui
+Icon=waydroid
+Terminal=false
+Categories=System;Utility;
+Keywords=Android;Waydroid;

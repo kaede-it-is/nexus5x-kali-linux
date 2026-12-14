@@ -1,0 +1,13 @@
+# Keep source text LF; do not let Git rewrite patches or shell scripts.
+* text=auto eol=lf
+*.patch text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+
+# Already-compressed or binary release inputs
+*.tar.xz binary
+*.img binary
+*.zst binary
+*.qcow2 binary
+*.png binary
+*.gif binary

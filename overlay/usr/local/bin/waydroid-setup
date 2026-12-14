@@ -1,0 +1,96 @@
+#!/bin/sh
+# waydroid-setup - run Android next to Kali on the 6.12 kernel.
+#
+# Android 8.1 itself cannot boot on a kernel newer than 3.10 on this phone:
+# its vendor HALs (KGSL/GPU, camera, modem, ion) are 3.10-ABI binaries.  A
+# self-contained Android system image has no such blobs, so Waydroid can run
+# it in an LXC container on the same 6.12 kernel as Kali, NetHunter and the
+# internal QCA6174.  Everything goes through generic kernel interfaces:
+# binder/binderfs, namespaces, memfd and overlayfs (see scripts/kernel.config).
+#
+# Graphics use mesa's gbm gralloc + freedreno, the same stack Phosh runs on,
+# because there is no Android gralloc/EGL blob for 6.12.
+#
+#   sudo waydroid-setup             install + download image + start container
+#   sudo waydroid-setup --no-start  prepare only (boot it later)
+#
+# The image is ~1.5 GB from ota.waydro.id - run this on Wi-Fi.  Telephony,
+# SMS and the camera do not exist in the container (they need the 3.10 vendor
+# stack); Wi-Fi networking comes from the host, and every NetHunter/aircrack
+# tool still runs natively in Kali.
+set -eu
+
+[ "$(id -u)" -eq 0 ] || exec sudo -E "$0" "$@"
+
+START=1
+[ "${1:-}" = "--no-start" ] && START=0
+
+msg() { echo "waydroid-setup: $*"; }
+die() { echo "waydroid-setup: $*" >&2; exit 1; }
+
+# 1. The running kernel must provide binderfs.  CONFIG_ANDROID_BINDER_IPC and
+#    CONFIG_ANDROID_BINDERFS are in scripts/kernel.config since the Waydroid
+#    change; an older boot image has neither.
+grep -qw binder /proc/filesystems ||
+	die "this kernel has no binderfs - flash a Kali boot image built after
+the Waydroid change (out/boot-kali-rev-10-dualboot-keep.img) and retry."
+
+# 2. Packages.  lxc + python3-gbinder are small; the Android image is the big
+#    download and is fetched in step 3.
+if ! command -v waydroid >/dev/null 2>&1; then
+	msg "installing waydroid"
+	apt-get update
+	DEBIAN_FRONTEND=noninteractive apt-get -y install --no-install-recommends \
+		waydroid lxc nftables curl ca-certificates
+fi
+
+# 3. System image: Android 11 / LineageOS 18.1, vanilla (no Google apps).
+#    Waydroid's default channel is the one with the widest device support.
+if [ ! -s /var/lib/waydroid/images/system.img ]; then
+	msg "downloading the Android system image (~1.5 GB)"
+	waydroid init || die "waydroid init failed (network? see the message above)"
+fi
+
+# 4. Mainline graphics.  Properties live in waydroid.cfg and are passed to
+#    the container on every start.  Keep any other keys intact.
+CFG=/var/lib/waydroid/waydroid.cfg
+if [ -f "$CFG" ]; then
+	python3 - "$CFG" <<'PY'
+import re
+import sys
+
+path = sys.argv[1]
+text = open(path).read()
+if "[properties]" not in text:
+    text = text.rstrip() + "\n\n[properties]\n"
+
+for key, value in (
+    ("ro.hardware.gralloc", "gbm"),
+    ("ro.hardware.egl", "mesa"),
+    ("ro.hardware.vulkan", "freedreno"),
+):
+    line = "%s=%s" % (key, value)
+    if re.search(r"(?m)^%s\s*=" % re.escape(key), text):
+        text = re.sub(r"(?m)^%s\s*=.*$" % re.escape(key), line, text)
+    else:
+        text = text.replace("[properties]", "[properties]\n" + line, 1)
+open(path, "w").write(text)
+PY
+	msg "graphics: gbm gralloc, mesa EGL, freedreno Vulkan"
+fi
+
+# 5. Container service: mounts binderfs and starts the LXC container.  It is
+#    safe to enable even before the image exists (it exits cleanly).
+systemctl enable waydroid-container.service
+if [ "$START" -eq 1 ]; then
+	systemctl start waydroid-container.service
+	cat <<'EOF'
+waydroid-setup: ready.
+
+From the Phosh session - a terminal or the "Waydroid" icon in the app grid:
+
+    waydroid show-full-ui
+
+The first start takes a minute while Android boots inside the container.
+EOF
+fi

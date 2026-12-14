@@ -1,0 +1,20 @@
+[Unit]
+Description=Prepare Waydroid (Android container) on first boot
+# Opt-in: create /KALI_WAYDROID on the Kali root filesystem.  The service is
+# enabled in every image but skipped unless that marker exists, so a 1.5 GB
+# download never starts on a metered connection by surprise.
+ConditionPathExists=/KALI_WAYDROID
+After=NetworkManager.service waydroid-container.service
+Wants=NetworkManager.service
+Requires=waydroid-container.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/waydroid-setup --no-start
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/tty1
+
+[Install]
+WantedBy=multi-user.target

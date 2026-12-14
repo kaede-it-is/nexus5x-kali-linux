@@ -1,0 +1,27 @@
+From 505bfd6400aed35d28fbe78529b1aae0018e20ac Mon Sep 17 00:00:00 2001
+From: bullhead-linux <bullhead-linux@localhost>
+Date: Sun, 6 Dec 2026 12:32:12 +0530
+Subject: [PATCH] drm/msm: build all msm objects after the generated headers
+
+---
+ drivers/gpu/drm/msm/Makefile | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/Makefile b/drivers/gpu/drm/msm/Makefile
+index 13110fcc4..0c6780b8e 100644
+--- a/drivers/gpu/drm/msm/Makefile
++++ b/drivers/gpu/drm/msm/Makefile
+@@ -212,7 +212,8 @@ DISPLAY_HEADERS = \
+ 	generated/mdp_common.xml.h \
+ 	generated/sfpb.xml.h
+ 
+-$(addprefix $(obj)/,$(adreno-y)): $(addprefix $(obj)/,$(ADRENO_HEADERS))
+-$(addprefix $(obj)/,$(msm-display-y)): $(addprefix $(obj)/,$(DISPLAY_HEADERS))
++# msm_gem_submit.o (patched for msm.allow_vram_carveout) includes
++# adreno_gpu.h too, so every msm object must wait for the generated headers.
++$(addprefix $(obj)/,$(msm-y)): $(addprefix $(obj)/,$(ADRENO_HEADERS) $(DISPLAY_HEADERS))
+ 
+ targets += $(ADRENO_HEADERS) $(DISPLAY_HEADERS)
+-- 
+2.56.1
+

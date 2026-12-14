@@ -1,0 +1,433 @@
+#!/bin/bash
+# Monitor mode / packet injection helper for the Nexus 5X Wi-Fi radios.
+#
+#   wifi-monitor list                 # all wireless interfaces, links, rfkill
+#   wifi-monitor status [iface]       # driver, modes, channel and reg domain
+#   wifi-monitor start [iface] [chan] # switch (or add) a monitor interface
+#   wifi-monitor stop  [iface]        # back to managed / remove monitor vif
+#   wifi-monitor test  [iface]        # aireplay-ng injection self-test
+#   wifi-monitor check [iface] [chan] # start and prove frames are arriving
+#   wifi-monitor diag                 # driver/firmware diagnostics
+#   wifi-monitor fix                  # bind an unclaimed RTL adapter now
+#   wifi-monitor perms                # fix Wireshark/dumpcap capture rights
+#
+# The default interface is the first non-monitor wlan*/wlx* interface and the
+# default channel is 1.  Leaving a monitor interface without a channel is the
+# usual reason airodump-ng/wifite show no networks: the radio is not tuned.
+#
+# There are two very different monitor-mode paths:
+#   - mac80211 (ath10k/QCA6174, ath9k_htc): change the interface type, or add
+#     a dedicated "<iface>mon" vif.  The managed vif must stay down or it
+#     holds the radio on its old channel and channel hopping fails.
+#   - Realtek vendor drivers (8188eu/8192eu): the driver's dedicated monitor
+#     vif is an injection-only dummy.  The *primary* interface must be put
+#     into monitor mode with iwconfig/iw; adding "<iface>mon" captures nothing.
+#
+# Injection is a property of the driver+firmware: the aircrack-ng RTL drivers
+# are the reliable choice; ath10k/QCA6174 monitor capture works, injection
+# support varies by firmware.
+set -u
+
+MON=
+die() { echo "wifi-monitor: $*" >&2; exit 1; }
+need_root() { [ "$(id -u)" -eq 0 ] || die "run as root (sudo wifi-monitor ...)"; }
+
+all_ifaces() {
+	local i
+	for i in /sys/class/net/*; do
+		[ -e "$i/phy80211" ] || [ -e "$i/wireless" ] || continue
+		echo "${i##*/}"
+	done | sort -u
+}
+
+default_iface() {
+	local i t
+	# Prefer a real WLAN interface: ath10k can expose p2p0 alongside wlan0,
+	# and a leftover monitor vif must not be picked as the default.
+	for i in $(all_ifaces); do
+		case "$i" in p2p*|mon*) continue ;; esac
+		t=$(iface_type "$i")
+		[ "$t" = monitor ] && continue
+		echo "$i"
+		return
+	done
+	for i in $(all_ifaces); do
+		case "$i" in p2p*|mon*) continue ;; esac
+		echo "$i"
+		return
+	done
+	all_ifaces | head -n1
+}
+
+is_mac80211() { [ -e "/sys/class/net/$1/phy80211" ]; }
+
+driver_of() {
+	local d
+	d=$(readlink -f "/sys/class/net/$1/device/driver" 2>/dev/null) || d=
+	[ -n "$d" ] && basename "$d"
+}
+
+iface_type() {
+	local t
+	t=$(iw dev "$1" info 2>/dev/null | awk '/type/{print $2; exit}')
+	[ -n "$t" ] || t=$(iface_mode "$1" | tr '[:upper:]' '[:lower:]')
+	echo "$t"
+}
+
+iface_mode() {
+	iwconfig "$1" 2>/dev/null |
+		sed -n 's/.*Mode:\([A-Za-z]*\).*/\1/p' | head -n1
+}
+
+# Stop NetworkManager/wpa_supplicant from touching this radio.  Without this
+# the supplicant re-opens the interface and either the type change fails or
+# the radio is pulled back to the AP's channel.
+release_iface() {
+	local iface=$1
+	if command -v nmcli >/dev/null 2>&1; then
+		nmcli device set "$iface" managed no >/dev/null 2>&1 || true
+		nmcli device disconnect "$iface" >/dev/null 2>&1 || true
+	fi
+	if command -v wpa_cli >/dev/null 2>&1; then
+		wpa_cli -i "$iface" terminate >/dev/null 2>&1 || true
+	fi
+	# Catch a supplicant that NetworkManager left behind for this interface.
+	pkill -f "wpa_supplicant.*([[:space:]]$iface([[:space:]]|$)|-i[[:space:]]*$iface([[:space:]]|$))" \
+		>/dev/null 2>&1 || true
+	sleep 0.3
+}
+
+restore_iface() {
+	local iface=$1
+	nmcli device set "$iface" managed yes >/dev/null 2>&1 || true
+	nmcli radio wifi on >/dev/null 2>&1 || true
+	systemctl start NetworkManager >/dev/null 2>&1 || true
+}
+
+# Set the channel only after the monitor interface is up.  For the vendor RTL
+# drivers use iwconfig first (it sends the firmware channel command); the
+# cfg80211 path is used for mac80211.
+set_channel() {
+	local dev=$1 ch=$2
+	if is_mac80211 "$dev"; then
+		iw dev "$dev" set channel "$ch" >/dev/null 2>&1 && return 0
+	fi
+	iwconfig "$dev" channel "$ch" >/dev/null 2>&1 && return 0
+	iw dev "$dev" set channel "$ch" >/dev/null 2>&1 && return 0
+	return 1
+}
+
+cmd_list() {
+	echo "== iw dev =="
+	iw dev 2>/dev/null || echo "  (no mac80211 interfaces)"
+	echo
+	echo "== iwconfig =="
+	local i found=
+	for i in $(all_ifaces); do
+		found=1
+		iwconfig "$i" 2>/dev/null
+	done
+	[ -n "$found" ] || echo "  (none)"
+	echo
+	echo "== links =="
+	ip -br link 2>/dev/null | grep -E 'wlan|wlx|mon' || echo "  (none)"
+	echo
+	echo "== rfkill =="
+	rfkill list 2>/dev/null || true
+}
+
+cmd_status() {
+	local iface=${1:-$(default_iface)} phy mode info
+	[ -n "$iface" ] || die "no wireless interface found (see: wifi-monitor diag)"
+	phy=$(iw dev "$iface" info 2>/dev/null | awk '/wiphy/{print "phy"$2; exit}')
+	mode=$(iface_mode "$iface")
+	echo "interface: $iface type=$(iface_type "$iface") mode=${mode:-?} driver=$(driver_of "$iface")"
+	iw dev "$iface" info 2>/dev/null || echo "  (no iw info; wext-only driver?)"
+	iwconfig "$iface" 2>/dev/null || true
+	echo "reg domain:"
+	iw reg get 2>/dev/null | head -n 8 || true
+	# Virtual (vendor) interfaces have no phy80211 and no wiphy entry, so
+	# there is nothing to print for them.
+	[ -n "$phy" ] || return 0
+	info=$(iw phy "$phy" info 2>/dev/null) || return 0
+	echo "supported interface modes:"
+	printf '%s\n' "$info" |
+		awk '/Supported interface modes:/{f=1;next} f&&/^[[:space:]]*\*/{print "  "$0;next} f{exit}'
+	echo "channels:"
+	printf '%s\n' "$info" |
+		awk '/Frequencies:/{f=1;next} f&&/^[[:space:]]*\*/{print "  "$0;next} f{exit}' | head -20
+}
+
+# Put the primary interface into monitor mode.  mac80211 may need a dedicated
+# vif; the Realtek vendor drivers must use the primary interface.  The managed
+# interface is left down so it cannot pin the radio to its old channel.
+cmd_start() {
+	local iface=${1:-$(default_iface)} chan=${2:-1} mon
+	need_root
+	[ -n "$iface" ] || die "no wireless interface found (see: wifi-monitor diag)"
+	[ -d "/sys/class/net/$iface" ] || die "$iface does not exist"
+
+	rfkill unblock wifi 2>/dev/null || true
+	release_iface "$iface"
+	ip link set "$iface" down 2>/dev/null || true
+
+	if is_mac80211 "$iface"; then
+		if iw dev "$iface" set type monitor 2>/dev/null; then
+			mon=$iface
+		else
+			# ath10k and other multi-vif mac80211 drivers.  Leave the
+			# managed vif down: an up station vif blocks channel changes.
+			mon=${iface}mon
+			iw dev "$mon" del 2>/dev/null || true
+			iw dev "$iface" interface add "$mon" type monitor ||
+				die "cannot create a monitor interface on $iface"
+		fi
+	else
+		# Realtek vendor drivers: the primary netdev is the one that
+		# actually receives monitor frames.  "<iface>mon" is a dummy.
+		if iwconfig "$iface" mode monitor 2>/dev/null; then
+			mon=$iface
+			# Sync cfg80211's view too when the driver accepts it; the
+			# wext path already switched the hardware.
+			iw dev "$iface" set type monitor >/dev/null 2>&1 || true
+		elif iw dev "$iface" set type monitor 2>/dev/null; then
+			mon=$iface
+		else
+			die "driver $(driver_of "$iface") refused monitor mode"
+		fi
+	fi
+
+	ip link set "$mon" up || die "cannot bring $mon up"
+	iw dev "$mon" set power_save off >/dev/null 2>&1 ||
+		iwconfig "$mon" power off >/dev/null 2>&1 || true
+	set_channel "$mon" "$chan" ||
+		echo "wifi-monitor: warning: could not set channel $chan" >&2
+
+	if [ "$(iface_type "$mon")" != monitor ] &&
+	   [ "$(iface_mode "$mon")" != Monitor ]; then
+		die "$mon did not enter monitor mode"
+	fi
+
+	# Report the channel the radio actually accepted.  A monitor interface
+	# that is up but still on the managed AP's channel is the other common
+	# "monitor works but nothing is captured" failure.
+	local cur
+	cur=$(iw dev "$mon" info 2>/dev/null |
+		sed -n 's/.*channel \([0-9][0-9]*\).*/\1/p' | head -n1)
+	[ -n "$cur" ] || cur=$(iwconfig "$mon" 2>/dev/null |
+		sed -n 's/.*Channel[=: ]*\([0-9][0-9]*\).*/\1/p' | head -n1)
+	if [ -n "$cur" ] && [ "$cur" != "$chan" ]; then
+		echo "wifi-monitor: warning: radio is on channel $cur, wanted $chan" >&2
+		echo "wifi-monitor: airodump-ng/wifite will look empty until it can retune" >&2
+	fi
+
+	MON=$mon
+	echo "wifi-monitor: $mon is monitor, channel ${cur:-$chan}, driver $(driver_of "$iface")"
+	iw dev "$mon" info 2>/dev/null || true
+	iwconfig "$mon" 2>/dev/null || true
+}
+
+cmd_stop() {
+	local iface=${1:-$(default_iface)} base m
+	need_root
+	[ -n "$iface" ] || die "no wireless interface found"
+
+	if [ "$(iface_type "$iface")" = monitor ] ||
+	   [ "$(iface_mode "$iface")" = Monitor ]; then
+		ip link set "$iface" down 2>/dev/null || true
+		# A dedicated vif can simply be removed; a primary interface goes
+		# back to station mode.
+		base=${iface%mon}
+		if [ "$iface" != "$base" ] && [ -d "/sys/class/net/$base" ]; then
+			iw dev "$iface" del 2>/dev/null || true
+			iface=$base
+		else
+			iw dev "$iface" set type managed 2>/dev/null ||
+				iwconfig "$iface" mode managed 2>/dev/null || true
+		fi
+	fi
+
+	# Remove a stale "<iface>mon" left by an earlier run.
+	m=${iface}mon
+	if [ "$m" != "$iface" ] && [ -d "/sys/class/net/$m" ]; then
+		iw dev "$m" del 2>/dev/null || true
+	fi
+
+	ip link set "$iface" up 2>/dev/null || true
+	restore_iface "$iface"
+	echo "wifi-monitor: $iface back in managed mode"
+}
+
+# Stop NetworkManager/wpa_supplicant from touching an interface without
+# changing its mode.  Used by the airmon-ng wrapper before delegating.
+cmd_release() {
+	local iface=${1:-$(default_iface)}
+	need_root
+	[ -n "$iface" ] || die "no wireless interface found"
+	release_iface "$iface"
+	echo "wifi-monitor: released $iface from NetworkManager/wpa_supplicant"
+}
+
+cmd_test() {
+	local iface=${1:-$(default_iface)}
+	need_root
+	[ -n "$iface" ] || die "no wireless interface found"
+	command -v aireplay-ng >/dev/null ||
+		die "aireplay-ng is missing (apt install aircrack-ng)"
+	echo "wifi-monitor: injection self-test on $iface (Ctrl-C to stop)"
+	exec aireplay-ng --test "$iface"
+}
+
+# Start monitor mode and prove that frames are really arriving.  This catches
+# the two common failures: no channel (radio not tuned) and a driver that only
+# reports "monitor" without switching the hardware.
+cmd_check() {
+	local iface=${1:-$(default_iface)} chan=${2:-1} mon
+	cmd_start "$iface" "$chan" || exit 1
+	mon=${MON:-$iface}
+	echo "wifi-monitor: listening on $mon for 8 seconds ..."
+	if command -v tcpdump >/dev/null 2>&1; then
+		if timeout 8 tcpdump -i "$mon" -nn -e -c 5 2>&1; then
+			echo "wifi-monitor: frames received on $mon"
+			return 0
+		fi
+	elif command -v tshark >/dev/null 2>&1; then
+		if timeout 8 tshark -i "$mon" -c 5 -a duration:8 2>&1; then
+			echo "wifi-monitor: frames received on $mon"
+			return 0
+		fi
+	else
+		echo "wifi-monitor: install tcpdump or tshark for this test" >&2
+		return 1
+	fi
+	echo "wifi-monitor: no frames; check channel, reg domain and driver" >&2
+	echo "wifi-monitor: interface state:" >&2
+	iw dev "$mon" info >&2 || true
+	iwconfig "$mon" >&2 || true
+	echo "wifi-monitor: recent driver messages:" >&2
+	dmesg 2>/dev/null |
+		grep -iE 'ath10k|8188eu|8192eu|rtl8|ath9k|cfg80211|firmware' |
+		tail -n 20 >&2 || true
+	return 1
+}
+
+cmd_diag() {
+	echo "== kernel $(uname -r) =="
+	echo "== helper =="
+	echo "  wifi-monitor: $(command -v wifi-monitor 2>/dev/null || echo missing)"
+	echo "  PATH=$PATH"
+	echo "== USB =="
+	lsusb 2>/dev/null | grep -viE 'root hub' || true
+	lsusb -t 2>/dev/null || true
+	echo "== USB devices and bound drivers =="
+	for d in /sys/bus/usb/devices/*; do
+		[ -r "$d/idVendor" ] || continue
+		vid=$(cat "$d/idVendor"); pid=$(cat "$d/idProduct")
+		[ "$vid" = 1d6b ] && continue
+		drv=-
+		for i in "$d"/*:*/driver; do
+			[ -e "$i" ] && drv=$(basename "$(readlink -f "$i")")
+		done
+		printf '  %s %s:%s  %-12s %s\n' "${d##*/}" "$vid" "$pid" "$drv" \
+			"$(cat "$d/product" 2>/dev/null)"
+	done
+	echo "== wireless drivers bound =="
+	for m in ath10k_pci 8188eu 8192eu rtl8xxxu ath9k_htc; do
+		n=$(find /sys/bus/*/drivers/$m -maxdepth 1 -type l 2>/dev/null | wc -l)
+		echo "  $m: $n device(s)"
+	done
+	echo "== wireless modules =="
+	lsmod 2>/dev/null | grep -E 'ath10k|8188eu|8192eu|rtl8|ath9k|cfg80211|mac80211' || true
+	echo "== interfaces =="
+	iw dev 2>/dev/null || true
+	for i in $(all_ifaces); do iwconfig "$i" 2>/dev/null; done
+	echo "== rfkill =="
+	rfkill list 2>/dev/null || true
+	echo "== regulatory domain =="
+	iw reg get 2>/dev/null || true
+	echo "== supplicants =="
+	ps -eo pid,args 2>/dev/null |
+		grep -E 'wpa_supplicant|NetworkManager|iwd' | grep -v grep || true
+	echo "== policy =="
+	cat /etc/modprobe.d/bullhead-wifi.conf 2>/dev/null || true
+	echo "== dmesg (wireless/usb) =="
+	dmesg 2>/dev/null | grep -iE 'ath10k|8188eu|8192eu|rtl8|ath9k|cfg80211|firmware|usb [0-9]-' | tail -80 || true
+}
+
+# Try to get an adapter that is visible in lsusb but has no wlan interface
+# onto the injection driver without rebooting.  Only Realtek vendor IDs are
+# touched, and only interfaces that have no driver bound.
+cmd_fix() {
+	need_root
+	rfkill unblock wifi 2>/dev/null || true
+	modprobe -r rtl8xxxu 2>/dev/null || true
+	modprobe cfg80211 2>/dev/null || true
+	modprobe 8188eu 2>/dev/null || true
+	modprobe 8192eu 2>/dev/null || true
+	sleep 1
+	[ -n "$(all_ifaces)" ] && { cmd_list; return; }
+	for d in /sys/bus/usb/devices/*; do
+		[ -r "$d/idVendor" ] || continue
+		vid=$(cat "$d/idVendor"); pid=$(cat "$d/idProduct")
+		case "$vid" in
+		0bda|2357|2001|7392|0df6|07b8|056e|2019|2c4e|0b05) ;;
+		*) continue ;;
+		esac
+		bound=
+		for i in "$d"/*:*/driver; do [ -e "$i" ] && bound=1; done
+		[ -n "$bound" ] && continue
+		echo "wifi-monitor: trying $vid:$pid on 8188eu/8192eu"
+		echo "$vid $pid" > /sys/bus/usb/drivers/8188eu/new_id 2>/dev/null ||
+		echo "$vid $pid" > /sys/bus/usb/drivers/8192eu/new_id 2>/dev/null ||
+			echo "wifi-monitor: $vid:$pid was not accepted"
+	done
+	sleep 2
+	cmd_list
+	echo "== last wireless messages =="
+	dmesg 2>/dev/null | grep -iE '8188|8192|rtl8|usb [0-9]-' | tail -20 || true
+}
+
+# Fix the "permission denied" / "dumpcap capabilities" errors from Wireshark
+# and tshark on a stick built before the package preseed was added.
+cmd_perms() {
+	need_root
+	if [ -x /usr/bin/dumpcap ]; then
+		if command -v setcap >/dev/null 2>&1; then
+			setcap cap_net_raw,cap_net_admin=eip /usr/bin/dumpcap &&
+				echo "wifi-monitor: dumpcap has capture capabilities"
+		else
+			# Older sticks may not have libcap2-bin.  The setuid helper
+			# the Debian package also supports works without it.
+			chmod u+s /usr/bin/dumpcap &&
+				echo "wifi-monitor: dumpcap is setuid root"
+		fi
+	fi
+	if getent group wireshark >/dev/null 2>&1 && id kali >/dev/null 2>&1; then
+		usermod -aG wireshark kali &&
+			echo "wifi-monitor: kali added to the wireshark group"
+	fi
+	if command -v dpkg-reconfigure >/dev/null 2>&1 &&
+	   command -v debconf-set-selections >/dev/null 2>&1 &&
+	   dpkg -s wireshark-common >/dev/null 2>&1; then
+		echo "wireshark-common wireshark-common/install-setuid boolean true" |
+			debconf-set-selections
+		DEBIAN_FRONTEND=noninteractive dpkg-reconfigure wireshark-common \
+			>/dev/null 2>&1 || true
+	fi
+	echo "wifi-monitor: log out and back in (or reboot) for group changes"
+	echo "wifi-monitor: test with: sudo -u kali dumpcap -D"
+}
+
+case "${1:-}" in
+list|ls) shift; cmd_list "$@" ;;
+status) shift; cmd_status "$@" ;;
+start|up) shift; cmd_start "$@" ;;
+stop|down|managed) shift; cmd_stop "$@" ;;
+release|prepare) shift; cmd_release "$@" ;;
+test|inject) shift; cmd_test "$@" ;;
+check|scan) shift; cmd_check "$@" ;;
+diag|debug) shift; cmd_diag "$@" ;;
+fix|bind) shift; cmd_fix "$@" ;;
+perms|capture) shift; cmd_perms "$@" ;;
+*) sed -n '2,24p' "$0"; exit 2 ;;
+esac

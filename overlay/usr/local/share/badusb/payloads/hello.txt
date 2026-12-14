@@ -1,0 +1,10 @@
+REM Minimal BadUSB demo: opens a terminal on a GNOME/Linux host.
+REM Run with: sudo badusb /usr/local/share/badusb/payloads/hello.txt
+DELAY 1200
+ALT F2
+DELAY 800
+STRING gnome-terminal
+ENTER
+DELAY 2500
+STRING echo "BadUSB: hello from the Nexus 5X"; id; uname -a
+ENTER

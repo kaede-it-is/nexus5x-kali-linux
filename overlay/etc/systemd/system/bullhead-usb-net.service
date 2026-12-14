@@ -1,0 +1,14 @@
+[Unit]
+Description=USB NCM link to the PC (ssh recovery when Wi-Fi has no driver)
+After=NetworkManager.service
+Wants=NetworkManager.service
+ConditionPathExists=/sys/class/udc
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/usb-net
+RemainAfterExit=yes
+# A no-op when the initramfs already brought usb0 up before switch_root.
+
+[Install]
+WantedBy=multi-user.target

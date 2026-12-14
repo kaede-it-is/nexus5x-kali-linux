@@ -1,0 +1,28 @@
+Vendored out-of-tree Wi-Fi drivers
+===================================
+
+These are the aircrack-ng Realtek USB drivers, used instead of the in-tree
+`rtl8xxxu` driver because they support monitor mode and packet injection and
+carry their own firmware:
+
+  rtl8188eus.tar.xz  RTL8188EU/EUS   (TP-Link TL-WN722N v2/v3 and clones)
+  rtl8192eu.tar.xz   RTL8192EU       (common 802.11n USB sticks)
+
+Each tarball is a `git archive` of the upstream tree (no .git, no build
+artifacts).  The 8188eu tarball additionally contains this change, needed by
+Linux 6.12's cfg80211 API:
+
+  cfg80211_rtw_set_monitor_channel() gained a `struct net_device *`
+
+Kept as archives instead of extracted trees so the kernel build only sees the
+sources it is compiling.  `scripts/build-wifi-drivers.sh` extracts and builds
+them against the bullhead kernel during `scripts/build-kernel.sh`.
+
+Upstream:
+  https://github.com/aircrack-ng/rtl8188eus
+  https://github.com/Mange/rtl8192eu-linux-driver
+
+Both upstream trees are GPL-2.0.  These are plain `git archive` tarballs and
+may not contain a separate top-level COPYING file; the license is in the
+source headers and at the upstream repositories above.  The rest of this
+repository is GPL-2.0-only (see ../LICENSE).

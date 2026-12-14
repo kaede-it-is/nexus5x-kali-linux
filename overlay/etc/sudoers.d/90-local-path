@@ -1,0 +1,5 @@
+# sudo resets PATH to secure_path.  Debian's default omits /usr/local/bin,
+# so helpers installed there ("sudo wifi-monitor", "sudo waydroid-setup",
+# "sudo badusb", ...) are reported as "command not found".  Keep the usual
+# Debian order and add the local directories.
+Defaults secure_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"

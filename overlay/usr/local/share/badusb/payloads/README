@@ -1,0 +1,11 @@
+DuckyScript payloads for the Nexus 5X BadUSB gadget.
+
+  sudo badusb /usr/local/share/badusb/payloads/notepad.txt
+
+Commands: REM/#, DEFAULT_DELAY, DELAY, STRING, STRINGLN, REPEAT,
+ENTER, TAB, ESC, SPACE, BACKSPACE, DELETE, INSERT, HOME, END,
+PAGEUP, PAGEDOWN, UP/DOWN/LEFT/RIGHT, CAPSLOCK, NUMLOCK,
+PRINTSCREEN, MENU, F1-F12, and modifier combos (GUI r, CTRL ALT t).
+
+Keep payloads short: the target may enumerate the device slowly and the
+gadget is removed as soon as the script finishes (use --keep to leave it).

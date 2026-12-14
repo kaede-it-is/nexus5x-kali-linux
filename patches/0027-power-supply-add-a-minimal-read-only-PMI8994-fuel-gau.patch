@@ -1,0 +1,620 @@
+From 74f5b844a3960b71b143a6ccebf5dffc51a69f06 Mon Sep 17 00:00:00 2001
+From: bullhead-linux <bullhead-linux@localhost>
+Date: Wed, 9 Dec 2026 13:20:38 +0530
+Subject: [PATCH] power: supply: add a minimal read-only PMI8994 fuel gauge
+
+The PMI8994 gauge runs its coulomb counter and ADCs on its own and
+publishes state of charge, voltage, current and temperature in SRAM.
+Read them through the FG memory interface (request MEM_AVAIL, then
+4-byte windows) and expose a battery power supply, so the Nexus 5X can
+show a real percentage without a battery profile or a fake curve.
+---
+ drivers/power/supply/Kconfig           |   9 +
+ drivers/power/supply/Makefile          |   1 +
+ drivers/power/supply/qcom_pmi8994_fg.c | 562 +++++++++++++++++++++++++
+ 3 files changed, 572 insertions(+)
+ create mode 100644 drivers/power/supply/qcom_pmi8994_fg.c
+
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index bcfa63fb9..b39a28e13 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -192,6 +192,15 @@ config BATTERY_QCOM_BATTMGR
+ 	  which is used on modern Qualcomm platforms to provide battery and
+ 	  power supply information.
+ 
++config BATTERY_PMI8994_FG
++	tristate "Qualcomm PMI8994 fuel gauge (read-only)"
++	depends on SPMI
++	help
++	  Say Y here to read the state of charge, voltage, current and
++	  temperature from the PMI8994 fuel gauge SRAM.  The gauge keeps
++	  running on its own; this driver only exposes its results as a
++	  battery power supply.
++
+ config BATTERY_OLPC
+ 	tristate "One Laptop Per Child battery"
+ 	depends on OLPC_EC
+diff --git a/drivers/power/supply/Makefile b/drivers/power/supply/Makefile
+index 8dcb41545..941689213 100644
+--- a/drivers/power/supply/Makefile
++++ b/drivers/power/supply/Makefile
+@@ -35,6 +35,7 @@ obj-$(CONFIG_BATTERY_LEGO_EV3)	+= lego_ev3_battery.o
+ obj-$(CONFIG_BATTERY_LENOVO_YOGA_C630) += lenovo_yoga_c630_battery.o
+ obj-$(CONFIG_BATTERY_PMU)	+= pmu_battery.o
+ obj-$(CONFIG_BATTERY_QCOM_BATTMGR)	+= qcom_battmgr.o
++obj-$(CONFIG_BATTERY_PMI8994_FG)	+= qcom_pmi8994_fg.o
+ obj-$(CONFIG_BATTERY_OLPC)	+= olpc_battery.o
+ obj-$(CONFIG_BATTERY_SAMSUNG_SDI)	+= samsung-sdi-battery.o
+ obj-$(CONFIG_BATTERY_COLLIE)	+= collie_battery.o
+diff --git a/drivers/power/supply/qcom_pmi8994_fg.c b/drivers/power/supply/qcom_pmi8994_fg.c
+new file mode 100644
+index 000000000..1374769e3
+--- /dev/null
++++ b/drivers/power/supply/qcom_pmi8994_fg.c
+@@ -0,0 +1,562 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Minimal PMI8994 fuel gauge for the LG Nexus 5X (MSM8992/bullhead).
++ *
++ * The PMI8994 gas gauge runs its coulomb counter and voltage/temperature ADCs
++ * autonomously once the bootloader (or Android) has started it.  Two things
++ * are exposed to the application processor:
++ *
++ *  - The SOC peripheral keeps a monotonic state of charge in a plain register
++ *    (0x4009).  Reading it needs no special handshake, and it is the same
++ *    value Android's qpnp-fg reports as the battery percentage.
++ *
++ *  - Voltage, current, temperature and OCV live in the gauge SRAM, which is
++ *    read through the FG memory interface.  That window is shared with the
++ *    gauge sequencer, so access has to be requested with a flag and granted
++ *    through the MEM_AVAIL status/interrupt.  The MEM_AVAIL interrupt must be
++ *    enabled ("mem-avail" IRQ 0 of peripheral 0x44); without it the gauge
++ *    never notifies the AP that the window is free.
++ *
++ * The register layout, SRAM addresses and conversion factors come from the LG
++ * 3.10 qpnp-fg driver (PMI8994 uses digital revision 0 offsets: CFG 0x40,
++ * CTL 0x41, ADDR_LSB 0x42, RD_DATA0 0x4c, WR_DATA0 0x48).
++ */
++
++#include <linux/completion.h>
++#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/interrupt.h>
++#include <linux/jiffies.h>
++#include <linux/math.h>
++#include <linux/math64.h>
++#include <linux/minmax.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_irq.h>
++#include <linux/platform_device.h>
++#include <linux/power_supply.h>
++#include <linux/regmap.h>
++
++#define FG_MEM_BASE_DEFAULT	0x4400	/* memory interface, SPMI USID 2 */
++#define FG_SOC_BASE_DEFAULT	0x4000	/* SOC peripheral, SPMI USID 2 */
++#define FG_SOC_MONOTONIC	0x09	/* 2-byte monotonic state of charge */
++
++/* Memory interface registers, relative to the memory interface base. */
++#define FG_MEM_INT_RT_STS	0x10
++#define FG_MEM_INTF_CFG		0x40
++#define FG_MEM_INTF_CTL		0x41
++#define FG_MEM_INTF_ADDR_LSB	0x42
++#define FG_MEM_INTF_WR_DATA0	0x48
++#define FG_MEM_INTF_RD_DATA0	0x4c
++#define FG_MEM_DIG_MINOR	0x00
++#define FG_MEM_DIG_MAJOR	0x01
++
++#define FG_MEM_AVAIL		BIT(0)
++#define FG_MEM_ACCESS_REQ	BIT(7)
++#define FG_MEM_LOW_LATENCY	BIT(6)
++#define FG_ACCESS_TIMEOUT_MS	1000
++#define FG_SNAPSHOT_MS		5000
++#define FG_SRAM_RETRY_MS	60000
++
++/* SRAM word / byte offset inside the 4-byte word, as in the vendor driver. */
++#define FG_SRAM_BATT_TEMP	0x550
++#define FG_SRAM_BATT_TEMP_OFF	2
++#define FG_SRAM_OCV		0x588
++#define FG_SRAM_OCV_OFF		3
++#define FG_SRAM_VOLTAGE		0x5cc
++#define FG_SRAM_VOLTAGE_OFF	1
++#define FG_SRAM_CURRENT		0x5cc
++#define FG_SRAM_CURRENT_OFF	3
++
++#define FG_FULL_PERCENT_8B	0xff
++#define FG_LSB_NUM		152587	/* 152.587 uV / uA per LSB */
++#define FG_LSB_DEN		1000
++#define FG_TEMP_LSB		625	/* 62.5 mK per LSB */
++#define FG_DECIKELVIN		2730
++
++struct pmi8994_fg {
++	struct device *dev;
++	struct regmap *map;
++	struct mutex lock;		/* serialises SRAM snapshots */
++	struct power_supply *battery;
++	struct power_supply_desc desc;
++	u16 mem_base;
++	u16 soc_base;
++	int irq;
++	struct completion mem_avail;
++
++	/* Cached snapshot so a burst of property reads costs one SPMI pass. */
++	unsigned long snap_jiffies;
++	unsigned long sram_retry_jiffies;
++	int capacity;
++	int voltage_uv;
++	int current_ua;
++	int temp_dc;
++	int ocv_uv;
++	bool cap_ok;
++	bool sram_ok;
++	bool sram_failed;
++};
++
++static int fg_read(struct pmi8994_fg *fg, u16 addr, u8 *buf, int len)
++{
++	unsigned int val;
++	int ret;
++
++	if (len == 1) {
++		ret = regmap_read(fg->map, addr, &val);
++		if (!ret)
++			buf[0] = val;
++		return ret;
++	}
++
++	return regmap_bulk_read(fg->map, addr, buf, len);
++}
++
++static int fg_write(struct pmi8994_fg *fg, u16 addr, const u8 *buf, int len)
++{
++	unsigned int val;
++	int ret;
++
++	if (len == 1) {
++		val = buf[0];
++		return regmap_write(fg->map, addr, val);
++	}
++
++	for (; len > 0; len--, buf++, addr++) {
++		val = *buf;
++		ret = regmap_write(fg->map, addr, val);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
++static int fg_masked_write(struct pmi8994_fg *fg, u16 addr, u8 mask, u8 val)
++{
++	u8 reg;
++	int ret;
++
++	ret = fg_read(fg, addr, &reg, 1);
++	if (ret)
++		return ret;
++
++	reg = (reg & ~mask) | (val & mask);
++
++	return fg_write(fg, addr, &reg, 1);
++}
++
++/*
++ * Ask the gauge for the SRAM window.
++ *
++ * The vendor driver keeps LOW_LATENCY set while it performs transactions and
++ * drives MEM_ACCESS_REQ high; the gauge answers with MEM_AVAIL.  A warm reboot
++ * can leave MEM_ACCESS_REQ already high with MEM_AVAIL low (the request was
++ * asserted by the previous kernel but never released), and the gauge then does
++ * not see a fresh request.  Toggle the bit so the sequencer gets a new edge.
++ */
++static int fg_sram_claim(struct pmi8994_fg *fg)
++{
++	unsigned long deadline;
++	u8 cfg, sts;
++	int ret;
++
++	ret = fg_read(fg, fg->mem_base + FG_MEM_INT_RT_STS, &sts, 1);
++	if (ret)
++		return ret;
++	if (sts & FG_MEM_AVAIL) {
++		fg_masked_write(fg, fg->mem_base + FG_MEM_INTF_CFG,
++				FG_MEM_LOW_LATENCY, FG_MEM_LOW_LATENCY);
++		return 0;
++	}
++
++	ret = fg_read(fg, fg->mem_base + FG_MEM_INTF_CFG, &cfg, 1);
++	if (ret)
++		return ret;
++
++	/* Fresh edge: drop a possibly stale request, then ask again. */
++	cfg &= ~FG_MEM_ACCESS_REQ;
++	fg_write(fg, fg->mem_base + FG_MEM_INTF_CFG, &cfg, 1);
++	udelay(1000);
++
++	cfg |= FG_MEM_ACCESS_REQ | FG_MEM_LOW_LATENCY;
++	ret = fg_write(fg, fg->mem_base + FG_MEM_INTF_CFG, &cfg, 1);
++	if (ret)
++		return ret;
++
++	reinit_completion(&fg->mem_avail);
++	if (fg->irq > 0)
++		wait_for_completion_timeout(&fg->mem_avail,
++					    msecs_to_jiffies(FG_ACCESS_TIMEOUT_MS));
++
++	deadline = jiffies + msecs_to_jiffies(FG_ACCESS_TIMEOUT_MS);
++	do {
++		ret = fg_read(fg, fg->mem_base + FG_MEM_INT_RT_STS, &sts, 1);
++		if (ret)
++			return ret;
++		if (sts & FG_MEM_AVAIL)
++			return 0;
++		usleep_range(200, 500);
++	} while (time_before(jiffies, deadline));
++
++	dev_warn_ratelimited(fg->dev,
++			     "SRAM access not granted (sts=%02x cfg=%02x irq=%d)\n",
++			     sts, cfg, fg->irq);
++	return -ETIMEDOUT;
++}
++
++static void fg_sram_release(struct pmi8994_fg *fg)
++{
++	u8 cfg;
++
++	if (fg_read(fg, fg->mem_base + FG_MEM_INTF_CFG, &cfg, 1))
++		return;
++	cfg &= ~FG_MEM_ACCESS_REQ;
++	fg_write(fg, fg->mem_base + FG_MEM_INTF_CFG, &cfg, 1);
++}
++
++/*
++ * Copy len bytes starting at SRAM address addr + off while the caller already
++ * owns the SRAM window.  The interface exposes 4-byte windows, so a transfer
++ * may cross a window boundary.
++ */
++static int fg_sram_read(struct pmi8994_fg *fg, u16 addr, int off, u8 *buf,
++			int len)
++{
++	u16 pos = addr + off;
++	u8 zero = 0;
++	int ret;
++
++	ret = fg_write(fg, fg->mem_base + FG_MEM_INTF_CTL, &zero, 1);
++	if (ret)
++		return ret;
++
++	while (len > 0) {
++		u16 word = (pos / 4) * 4;
++		int woff = pos % 4;
++		int n = min(len, 4 - woff);
++		u8 abuf[2] = { word & 0xff, word >> 8 };
++
++		ret = fg_write(fg, fg->mem_base + FG_MEM_INTF_ADDR_LSB,
++			       abuf, sizeof(abuf));
++		if (ret)
++			return ret;
++
++		ret = fg_read(fg, fg->mem_base + FG_MEM_INTF_RD_DATA0 + woff,
++			      buf, n);
++		if (ret)
++			return ret;
++
++		buf += n;
++		pos += n;
++		len -= n;
++	}
++
++	return 0;
++}
++
++/*
++ * State of charge: the SOC peripheral keeps two shadow bytes of the same
++ * value.  This is the number Android shows, and it needs no SRAM access.
++ */
++static int fg_read_capacity(struct pmi8994_fg *fg)
++{
++	u8 cap[2];
++	int i, ret;
++
++	for (i = 0; i < 3; i++) {
++		ret = fg_read(fg, fg->soc_base + FG_SOC_MONOTONIC, cap, 2);
++		if (ret)
++			return ret;
++		if (cap[0] == cap[1])
++			break;
++	}
++
++	if (cap[0] != cap[1])
++		cap[0] = min(cap[0], cap[1]);
++
++	fg->capacity = (cap[0] * 100) / FG_FULL_PERCENT_8B;
++	fg->capacity = clamp(fg->capacity, 0, 100);
++	fg->cap_ok = true;
++
++	return 0;
++}
++
++static int fg_read_sram(struct pmi8994_fg *fg)
++{
++	u8 volt[2], curr[2], temp[2], ocv[2];
++	s16 raw_curr, raw_temp;
++	u16 raw_volt, raw_ocv;
++	int ret;
++
++	mutex_lock(&fg->lock);
++	ret = fg_sram_claim(fg);
++	if (ret)
++		goto out;
++
++	ret = fg_sram_read(fg, FG_SRAM_VOLTAGE, FG_SRAM_VOLTAGE_OFF, volt, 2);
++	if (!ret)
++		ret = fg_sram_read(fg, FG_SRAM_CURRENT, FG_SRAM_CURRENT_OFF,
++				   curr, 2);
++	if (!ret)
++		ret = fg_sram_read(fg, FG_SRAM_BATT_TEMP, FG_SRAM_BATT_TEMP_OFF,
++				   temp, 2);
++	if (!ret)
++		ret = fg_sram_read(fg, FG_SRAM_OCV, FG_SRAM_OCV_OFF, ocv, 2);
++
++	fg_sram_release(fg);
++
++	if (ret)
++		goto out;
++
++	raw_volt = volt[0] | volt[1] << 8;
++	raw_curr = curr[0] | curr[1] << 8;
++	raw_temp = temp[0] | temp[1] << 8;
++	raw_ocv = ocv[0] | ocv[1] << 8;
++
++	fg->voltage_uv = div_u64((u64)raw_volt * FG_LSB_NUM, FG_LSB_DEN);
++	/* Counts out of the battery are positive, so this is already signed. */
++	fg->current_ua = div_s64((s64)raw_curr * FG_LSB_NUM, FG_LSB_DEN);
++	fg->temp_dc = ((int)raw_temp * FG_TEMP_LSB) / 1000 - FG_DECIKELVIN;
++	fg->ocv_uv = div_u64((u64)raw_ocv * FG_LSB_NUM, FG_LSB_DEN);
++	fg->sram_ok = true;
++	fg->sram_failed = false;
++
++	dev_dbg(fg->dev, "u=%d uA=%d t=%d ocv=%d\n", fg->voltage_uv,
++		fg->current_ua, fg->temp_dc, fg->ocv_uv);
++out:
++	mutex_unlock(&fg->lock);
++	return ret;
++}
++
++static void fg_snapshot(struct pmi8994_fg *fg)
++{
++	if ((fg->cap_ok || fg->sram_ok) &&
++	    time_before(jiffies, fg->snap_jiffies + msecs_to_jiffies(FG_SNAPSHOT_MS)))
++		return;
++
++	fg_read_capacity(fg);
++
++	/* Do not stall every power-supply read if the SRAM handshake is broken. */
++	if (fg->sram_failed &&
++	    time_before(jiffies, fg->sram_retry_jiffies +
++			msecs_to_jiffies(FG_SRAM_RETRY_MS)))
++		goto done;
++
++	if (fg_read_sram(fg) && !fg->sram_ok) {
++		fg->sram_failed = true;
++		fg->sram_retry_jiffies = jiffies;
++	}
++done:
++	fg->snap_jiffies = jiffies;
++}
++
++static int fg_get_property(struct power_supply *psy,
++			   enum power_supply_property prop,
++			   union power_supply_propval *val)
++{
++	struct pmi8994_fg *fg = power_supply_get_drvdata(psy);
++
++	fg_snapshot(fg);
++
++	switch (prop) {
++	case POWER_SUPPLY_PROP_PRESENT:
++		val->intval = 1;
++		break;
++	case POWER_SUPPLY_PROP_CAPACITY:
++		if (!fg->cap_ok)
++			return -ENODATA;
++		val->intval = fg->capacity;
++		break;
++	case POWER_SUPPLY_PROP_STATUS:
++		if (!fg->sram_ok) {
++			val->intval = POWER_SUPPLY_STATUS_UNKNOWN;
++			break;
++		}
++		/*
++		 * The gauge counts current out of the battery as positive.
++		 * Small currents around full charge are not meaningful.
++		 */
++		if (fg->current_ua < -20000)
++			val->intval = POWER_SUPPLY_STATUS_CHARGING;
++		else if (fg->voltage_uv > 4150000 && fg->current_ua > -100000)
++			val->intval = POWER_SUPPLY_STATUS_FULL;
++		else
++			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
++		break;
++	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
++		if (!fg->sram_ok)
++			return -ENODATA;
++		val->intval = fg->voltage_uv;
++		break;
++	case POWER_SUPPLY_PROP_VOLTAGE_OCV:
++		if (!fg->sram_ok)
++			return -ENODATA;
++		val->intval = fg->ocv_uv;
++		break;
++	case POWER_SUPPLY_PROP_CURRENT_NOW:
++		if (!fg->sram_ok)
++			return -ENODATA;
++		val->intval = fg->current_ua;
++		break;
++	case POWER_SUPPLY_PROP_TEMP:
++		if (!fg->sram_ok)
++			return -ENODATA;
++		val->intval = fg->temp_dc;
++		break;
++	case POWER_SUPPLY_PROP_HEALTH:
++		if (fg->temp_dc >= 450)
++			val->intval = POWER_SUPPLY_HEALTH_OVERHEAT;
++		else
++			val->intval = POWER_SUPPLY_HEALTH_GOOD;
++		break;
++	case POWER_SUPPLY_PROP_TECHNOLOGY:
++		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
++		break;
++	case POWER_SUPPLY_PROP_MODEL_NAME:
++		val->strval = "PMI8994";
++		break;
++	case POWER_SUPPLY_PROP_MANUFACTURER:
++		val->strval = "Qualcomm";
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static enum power_supply_property fg_props[] = {
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_CAPACITY,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	POWER_SUPPLY_PROP_VOLTAGE_OCV,
++	POWER_SUPPLY_PROP_CURRENT_NOW,
++	POWER_SUPPLY_PROP_TEMP,
++	POWER_SUPPLY_PROP_PRESENT,
++	POWER_SUPPLY_PROP_HEALTH,
++	POWER_SUPPLY_PROP_TECHNOLOGY,
++	POWER_SUPPLY_PROP_MODEL_NAME,
++	POWER_SUPPLY_PROP_MANUFACTURER,
++};
++
++static irqreturn_t fg_mem_avail_irq(int irq, void *data)
++{
++	struct pmi8994_fg *fg = data;
++	u8 sts;
++
++	if (!fg_read(fg, fg->mem_base + FG_MEM_INT_RT_STS, &sts, 1) &&
++	    (sts & FG_MEM_AVAIL))
++		complete(&fg->mem_avail);
++
++	return IRQ_HANDLED;
++}
++
++static int pmi8994_fg_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct power_supply_config cfg = {};
++	struct pmi8994_fg *fg;
++	u32 base = FG_MEM_BASE_DEFAULT;
++	u32 soc_base = FG_SOC_BASE_DEFAULT;
++	u8 rev[4], sts, cfg_reg;
++	int ret;
++
++	fg = devm_kzalloc(dev, sizeof(*fg), GFP_KERNEL);
++	if (!fg)
++		return -ENOMEM;
++
++	of_property_read_u32(dev->of_node, "reg", &base);
++	of_property_read_u32(dev->of_node, "qcom,soc-base", &soc_base);
++
++	fg->dev = dev;
++	fg->mem_base = base;
++	fg->soc_base = soc_base;
++	mutex_init(&fg->lock);
++	init_completion(&fg->mem_avail);
++	platform_set_drvdata(pdev, fg);
++
++	fg->map = dev_get_regmap(dev->parent, NULL);
++	if (!fg->map)
++		return dev_err_probe(dev, -EPROBE_DEFER,
++				     "parent PMIC regmap not ready\n");
++
++	/*
++	 * MEM_AVAIL is the SRAM grant handshake.  Requesting the IRQ enables
++	 * the peripheral interrupt, which is what lets the gauge notify the AP
++	 * that the SRAM window was handed over.
++	 */
++	fg->irq = of_irq_get_byname(dev->of_node, "mem-avail");
++	if (fg->irq == -EPROBE_DEFER)
++		return -EPROBE_DEFER;
++	if (fg->irq > 0) {
++		ret = devm_request_threaded_irq(dev, fg->irq, NULL,
++						fg_mem_avail_irq, IRQF_ONESHOT,
++						"mem-avail", fg);
++		if (ret) {
++			dev_warn(dev, "failed to request mem-avail IRQ: %d\n",
++				 ret);
++			fg->irq = 0;
++		}
++	} else {
++		dev_warn(dev, "no mem-avail IRQ, SRAM reads may time out\n");
++		fg->irq = 0;
++	}
++
++	fg->desc.name = "battery";
++	fg->desc.type = POWER_SUPPLY_TYPE_BATTERY;
++	fg->desc.properties = fg_props;
++	fg->desc.num_properties = ARRAY_SIZE(fg_props);
++	fg->desc.get_property = fg_get_property;
++
++	cfg.drv_data = fg;
++	cfg.of_node = dev->of_node;
++
++	fg->battery = devm_power_supply_register(dev, &fg->desc, &cfg);
++	if (IS_ERR(fg->battery))
++		return dev_err_probe(dev, PTR_ERR(fg->battery),
++				     "failed to register battery\n");
++
++	if (!fg_read(fg, fg->mem_base + FG_MEM_DIG_MINOR, rev, sizeof(rev)))
++		dev_info(dev, "FG revision %d.%d ana %d.%d\n",
++			 rev[FG_MEM_DIG_MAJOR], rev[FG_MEM_DIG_MINOR],
++			 rev[3], rev[2]);
++
++	if (!fg_read(fg, fg->mem_base + FG_MEM_INT_RT_STS, &sts, 1) &&
++	    !fg_read(fg, fg->mem_base + FG_MEM_INTF_CFG, &cfg_reg, 1))
++		dev_info(dev, "mem-if status %02x cfg %02x\n", sts, cfg_reg);
++
++	/* Read once so the first userspace query already has real values. */
++	fg_snapshot(fg);
++	if (fg->cap_ok)
++		dev_info(dev, "PMI8994 gauge: %d%%%s\n", fg->capacity,
++			 fg->sram_ok ? "" : " (SRAM unavailable)");
++	else
++		dev_warn(dev, "PMI8994 gauge present but SOC read failed\n");
++
++	if (fg->sram_ok)
++		dev_info(dev, "PMI8994 gauge: %d uV, %d uA, %d.%d C\n",
++			 fg->voltage_uv, fg->current_ua, fg->temp_dc / 10,
++			 abs(fg->temp_dc % 10));
++
++	return 0;
++}
++
++static const struct of_device_id pmi8994_fg_of_match[] = {
++	{ .compatible = "qcom,pmi8994-fg" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, pmi8994_fg_of_match);
++
++static struct platform_driver pmi8994_fg_driver = {
++	.probe = pmi8994_fg_probe,
++	.driver = {
++		.name = "qcom-pmi8994-fg",
++		.of_match_table = pmi8994_fg_of_match,
++	},
++};
++module_platform_driver(pmi8994_fg_driver);
++
++MODULE_DESCRIPTION("Qualcomm PMI8994 fuel gauge (read-only)");
++MODULE_LICENSE("GPL");
+-- 
+2.56.1
+

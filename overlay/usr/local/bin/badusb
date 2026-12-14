@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+"""badusb - run a DuckyScript payload as a USB HID keyboard on the Nexus 5X.
+
+The phone's USB-C port is put into device mode and a ConfigFS HID gadget is
+created, so the target sees an ordinary boot keyboard. This is the same
+technique as a USB Rubber Ducky; no extra hardware is needed.
+
+Examples:
+    sudo badusb /usr/local/share/badusb/payloads/hello.txt
+    sudo badusb --dry-run payload.txt
+    sudo badusb --keep --vid 0x046d --pid 0xc31c payload.txt
+
+Supported DuckyScript: REM/# comments, DEFAULT_DELAY, DELAY, STRING,
+STRINGLN, REPEAT, ENTER, TAB, ESC, SPACE, BACKSPACE, DELETE, INSERT, HOME,
+END, PAGEUP/PAGEDOWN, arrows, CAPSLOCK, NUMLOCK, PRINTSCREEN, MENU, F1-F12,
+and modifier combos such as `GUI r`, `CTRL ALT t`, `SHIFT TAB`.
+"""
+import argparse
+import os
+import re
+import shutil
+import signal
+import sys
+import time
+
+CFG = "/sys/kernel/config"
+G = os.path.join(CFG, "usb_gadget", "badusb")
+UDC_DIR = "/sys/class/udc"
+
+# HID boot-keyboard report descriptor (same one usb-gadget writes).
+REPORT_DESC = bytes([
+    0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7,
+    0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x95, 0x01,
+    0x75, 0x08, 0x81, 0x01, 0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0x65,
+    0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00, 0xc0,
+])
+
+MOD = {
+    "CTRL": 0x01, "CONTROL": 0x01, "LEFTCTRL": 0x01, "RCTRL": 0x10,
+    "SHIFT": 0x02, "LEFTSHIFT": 0x02, "RSHIFT": 0x20,
+    "ALT": 0x04, "LEFTALT": 0x04, "RALT": 0x40, "ALTGR": 0x40,
+    "GUI": 0x08, "WINDOWS": 0x08, "COMMAND": 0x08, "META": 0x08,
+    "SUPER": 0x08, "WIN": 0x08, "RGUI": 0x80,
+}
+
+KEYS = {
+    "ENTER": 0x28, "RETURN": 0x28, "ESC": 0x29, "ESCAPE": 0x29,
+    "BACKSPACE": 0x2a, "TAB": 0x2b, "SPACE": 0x2c, "CAPSLOCK": 0x39,
+    "PRINTSCREEN": 0x46, "SCROLLLOCK": 0x47, "PAUSE": 0x48,
+    "INSERT": 0x49, "HOME": 0x4a, "PAGEUP": 0x4b, "DELETE": 0x4c,
+    "END": 0x4d, "PAGEDOWN": 0x4e, "RIGHT": 0x4f, "RIGHTARROW": 0x4f,
+    "LEFT": 0x50, "LEFTARROW": 0x50, "DOWN": 0x51, "DOWNARROW": 0x51,
+    "UP": 0x52, "UPARROW": 0x52, "NUMLOCK": 0x53, "MENU": 0x65,
+    "APP": 0x65, "POWER": 0x66,
+}
+
+# ASCII -> (HID usage id, needs shift)
+DIGITS = {c: 0x1e + i for i, c in enumerate("1234567890")}
+PUNCT_KEY = {
+    "-": 0x2d, "=": 0x2e, "[": 0x2f, "]": 0x30, "\\": 0x31, ";": 0x33,
+    "'": 0x34, "`": 0x35, ",": 0x36, ".": 0x37, "/": 0x38, " ": 0x2c,
+}
+SHIFTED = {"!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6",
+           "&": "7", "*": "8", "(": "9", ")": "0", "_": "-", "+": "=",
+           "{": "[", "}": "]", "|": "\\", ":": ";", '"': "'", "~": "`",
+           "<": ",", ">": ".", "?": "/"}
+CHAR = {}
+for c in "abcdefghijklmnopqrstuvwxyz":
+    CHAR[c] = (0x04 + ord(c) - ord("a"), False)
+    CHAR[c.upper()] = (0x04 + ord(c) - ord("a"), True)
+for c, k in DIGITS.items():
+    CHAR[c] = (k, False)
+for c, k in PUNCT_KEY.items():
+    CHAR[c] = (k, False)
+for c, base in SHIFTED.items():
+    CHAR[c] = (CHAR[base][0], True)
+for i in range(1, 13):
+    KEYS[f"F{i}"] = 0x3a + i - 1
+
+
+def die(msg):
+    print(f"badusb: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def root():
+    if os.geteuid() != 0:
+        die("run as root")
+
+
+def sh(cmd):
+    return os.system(cmd)
+
+
+def mount_configfs():
+    os.makedirs(CFG, exist_ok=True)
+    if not os.path.ismount(CFG):
+        if sh(f"mount -t configfs none {CFG}") != 0:
+            die("cannot mount configfs")
+
+
+def remove_gadget():
+    if not os.path.isdir(G):
+        return
+    for f in ("UDC",):
+        try:
+            open(os.path.join(G, f), "w").write("\n")
+        except OSError:
+            pass
+    for d in (os.path.join(G, "configs", "c.1"),):
+        try:
+            for e in os.listdir(d):
+                p = os.path.join(d, e)
+                if os.path.islink(p):
+                    os.unlink(p)
+        except OSError:
+            pass
+    try:
+        for e in os.listdir(os.path.join(G, "functions")):
+            try:
+                os.rmdir(os.path.join(G, "functions", e))
+            except OSError:
+                pass
+    except OSError:
+        pass
+    for d in (os.path.join(G, "configs", "c.1"), os.path.join(G, "strings", "0x409"),
+              os.path.join(G, "configs", "c.1", "strings", "0x409"),
+              os.path.join(G, "configs"), G):
+        try:
+            os.rmdir(d)
+        except OSError:
+            pass
+
+
+def to_device_mode():
+    p = "/sys/class/typec/port0/data_role"
+    if os.access(p, os.W_OK):
+        try:
+            open(p, "w").write("device")
+        except OSError:
+            pass
+    for d in ("/sys/class/usb_role",):
+        try:
+            for e in os.listdir(d):
+                p = os.path.join(d, e, "role")
+                if os.access(p, os.W_OK):
+                    try:
+                        open(p, "w").write("device")
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+
+
+def find_udc():
+    try:
+        for e in os.listdir(UDC_DIR):
+            return e
+    except OSError:
+        pass
+    return None
+
+
+def setup_gadget(vid, pid, manufacturer, product):
+    mount_configfs()
+    remove_gadget()
+    os.makedirs(G, exist_ok=True)
+    open(os.path.join(G, "idVendor"), "w").write(f"0x{vid:04x}")
+    open(os.path.join(G, "idProduct"), "w").write(f"0x{pid:04x}")
+    open(os.path.join(G, "bcdDevice"), "w").write("0x0100")
+    open(os.path.join(G, "bcdUSB"), "w").write("0x0200")
+    s = os.path.join(G, "strings", "0x409")
+    os.makedirs(s, exist_ok=True)
+    open(os.path.join(s, "serialnumber"), "w").write("bullhead")
+    open(os.path.join(s, "manufacturer"), "w").write(manufacturer)
+    open(os.path.join(s, "product"), "w").write(product)
+    c = os.path.join(G, "configs", "c.1")
+    os.makedirs(os.path.join(c, "strings", "0x409"), exist_ok=True)
+    open(os.path.join(c, "strings", "0x409", "configuration"), "w").write("badusb")
+    open(os.path.join(c, "MaxPower"), "w").write("250")
+    h = os.path.join(G, "functions", "hid.usb0")
+    os.makedirs(h, exist_ok=True)
+    open(os.path.join(h, "protocol"), "w").write("1")
+    open(os.path.join(h, "subclass"), "w").write("1")
+    open(os.path.join(h, "report_length"), "w").write("8")
+    open(os.path.join(h, "report_desc"), "wb").write(REPORT_DESC)
+    os.symlink(h, os.path.join(c, "hid.usb0"))
+    to_device_mode()
+    udc = find_udc()
+    if not udc:
+        die("no UDC found; connect the phone's USB-C port to the target computer")
+    open(os.path.join(G, "UDC"), "w").write(udc + "\n")
+    for _ in range(50):
+        if os.path.exists("/dev/hidg0"):
+            return
+        time.sleep(0.1)
+    die("/dev/hidg0 did not appear (check dmesg)")
+
+
+class Keyboard:
+    def __init__(self, path="/dev/hidg0", char_delay=0.006):
+        self.fd = os.open(path, os.O_WRONLY)
+        self.char_delay = char_delay
+
+    def close(self):
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+
+    def _send(self, mods, key):
+        os.write(self.fd, bytes([mods, 0, key, 0, 0, 0, 0, 0]))
+
+    def tap(self, mods, key, delay=None):
+        self._send(mods, key)
+        time.sleep(delay if delay is not None else self.char_delay)
+        self._send(0, 0)
+        time.sleep(self.char_delay)
+
+    def type_char(self, ch):
+        if ch == "\n":
+            self.tap(0, KEYS["ENTER"])
+            return
+        if ch == "\t":
+            self.tap(0, KEYS["TAB"])
+            return
+        info = CHAR.get(ch)
+        if info is None:
+            # Unknown non-ASCII: type a question mark rather than aborting.
+            info = CHAR["?"]
+        key, shift = info
+        self.tap(0x02 if shift else 0, key)
+
+    def type_string(self, text):
+        for ch in text:
+            self.type_char(ch)
+
+
+def parse_key(tok):
+    tok = tok.upper()
+    if tok in MOD:
+        return ("mod", MOD[tok])
+    if tok in KEYS:
+        return ("key", KEYS[tok])
+    if len(tok) == 1 and tok.lower() in CHAR:
+        key, shift = CHAR[tok.lower()]
+        return ("key", key, 0x02 if shift else 0)
+    if len(tok) == 1 and tok in CHAR:
+        key, shift = CHAR[tok]
+        return ("key", key, 0x02 if shift else 0)
+    return None
+
+
+def do_combo(kb, line):
+    toks = [t for t in re.split(r"[\s+\-]+", line.strip()) if t]
+    if not toks:
+        return
+    mods = 0
+    keys = []
+    for t in toks:
+        p = parse_key(t)
+        if p is None:
+            die(f"unknown key: {t!r} in {line!r}")
+        if p[0] == "mod":
+            mods |= p[1]
+        else:
+            keys.append(p)
+    if not keys:
+        # Modifier-only line: tap it.
+        kb.tap(mods, 0)
+        return
+    # DuckyScript allows several keys, but HID sends one at a time.
+    for _, key, *extra in keys:
+        kb.tap(mods | (extra[0] if extra else 0), key)
+
+
+def run_payload(kb, path, dry_run=False):
+    default_delay = 0.0
+    last = None
+    try:
+        lines = open(path, "r", encoding="utf-8", errors="replace").read().splitlines()
+    except OSError as e:
+        die(str(e))
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#") or line.upper().startswith("REM"):
+            continue
+        cmd, _, arg = line.partition(" ")
+        C = cmd.upper()
+        if dry_run:
+            print(line)
+            continue
+        if C in ("DEFAULT_DELAY", "DEFAULTDELAY"):
+            default_delay = max(0, int(arg.strip() or "0")) / 1000.0
+            continue
+        if C == "REPEAT":
+            n = int(arg.strip() or "1")
+            if last:
+                for _ in range(n):
+                    exec_line(kb, last, default_delay)
+            continue
+        exec_line(kb, line, default_delay)
+        last = line
+
+
+def exec_line(kb, line, default_delay=0.0):
+    cmd, _, arg = line.partition(" ")
+    C = cmd.upper()
+    if C in ("STRING", "STRINGLN"):
+        kb.type_string(arg)
+        if C == "STRINGLN":
+            kb.tap(0, KEYS["ENTER"])
+    elif C == "DELAY":
+        time.sleep(max(0, int(arg.strip() or "0")) / 1000.0)
+    elif C in ("DEFAULT_DELAY", "DEFAULTDELAY"):
+        return
+    else:
+        do_combo(kb, line)
+    if default_delay:
+        time.sleep(default_delay)
+
+
+def main():
+    ap = argparse.ArgumentParser(add_help=True, description="Run a DuckyScript payload as a USB HID keyboard")
+    ap.add_argument("payload", nargs="?", help="payload file")
+    ap.add_argument("--vid", default="0x1d6b", help="USB vendor id (default 0x1d6b)")
+    ap.add_argument("--pid", default="0x0104", help="USB product id (default 0x0104)")
+    ap.add_argument("--manufacturer", default="LG")
+    ap.add_argument("--product", default="Nexus 5X")
+    ap.add_argument("--char-delay", type=float, default=6.0, help="ms between keystrokes (default 6)")
+    ap.add_argument("--keep", action="store_true", help="leave the gadget plugged in after typing")
+    ap.add_argument("--dry-run", action="store_true", help="only print parsed payload lines")
+    ap.add_argument("--stop", action="store_true", help="remove the gadget and exit")
+    args = ap.parse_args()
+
+    if args.stop:
+        root()
+        remove_gadget()
+        print("badusb: gadget removed")
+        return
+    if not args.payload:
+        ap.error("a payload file is required")
+    if not os.path.isfile(args.payload):
+        die(f"{args.payload}: no such file")
+
+    if args.dry_run:
+        run_payload(None, args.payload, dry_run=True)
+        return
+
+    root()
+    setup_gadget(int(args.vid, 0), int(args.pid, 0), args.manufacturer, args.product)
+    kb = Keyboard(char_delay=max(0.0, args.char_delay) / 1000.0)
+    done = False
+
+    def bye(*_):
+        nonlocal done
+        if not done:
+            done = True
+            kb.close()
+            if not args.keep:
+                remove_gadget()
+        sys.exit(0)
+
+    signal.signal(signal.SIGINT, bye)
+    signal.signal(signal.SIGTERM, bye)
+    try:
+        run_payload(kb, args.payload)
+        time.sleep(0.3)
+    finally:
+        bye()
+
+
+if __name__ == "__main__":
+    main()

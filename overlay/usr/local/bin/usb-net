@@ -1,0 +1,52 @@
+#!/bin/bash
+# Keep the USB network link to the PC alive from the real system.
+#
+# The initramfs normally creates the NCM gadget and the 172.16.42.1 address
+# before switch_root (rootfs/usr/share/learn/usb-net-up.sh), because that works
+# even when the flashed rootfs has no matching kernel modules. This script is
+# the idempotent systemd half: it does nothing when the link is already up, and
+# otherwise creates it through /usr/local/bin/usb-gadget, then serves DHCP so
+# the PC can simply ask for an address.
+set -euo pipefail
+
+PHONE_IP=172.16.42.1
+
+# NetworkManager must not treat this as a normal ethernet port: a DHCP client
+# on usb0 would flush the fixed address the phone needs to hand out.
+install -d /etc/NetworkManager/conf.d
+cat >/etc/NetworkManager/conf.d/99-usb0-unmanaged.conf <<'EOF'
+[keyfile]
+unmanaged-devices=interface-name:usb0
+EOF
+
+if ! ip link show usb0 >/dev/null 2>&1; then
+	# No gadget yet. The helper handles cable/role detection; if this port is
+	# the USB host (stick boot) it will fail and there is nothing to do.
+	/usr/local/bin/usb-gadget net ncm || exit 0
+fi
+
+ip link set usb0 up 2>/dev/null || true
+ip addr replace "$PHONE_IP"/24 dev usb0 2>/dev/null || true
+
+# One DHCP server only: the initramfs one may still be running, and a repeated
+# start of this unit must not spawn a second dnsmasq on the same port.
+if pidof udhcpd >/dev/null 2>&1; then
+	exit 0
+fi
+if [ -e /run/usb-net.pid ] && kill -0 "$(cat /run/usb-net.pid)" 2>/dev/null; then
+	exit 0
+fi
+
+if command -v dnsmasq >/dev/null 2>&1; then
+	dnsmasq \
+		--interface=usb0 --bind-dynamic \
+		--except-interface=lo \
+		--dhcp-range=172.16.42.2,172.16.42.2,255.255.255.0,12h \
+		--dhcp-leasefile=/run/usb-net.leases \
+		--pid-file=/run/usb-net.pid \
+		--no-resolv --no-hosts
+elif command -v udhcpd >/dev/null 2>&1 && [ -r /etc/udhcpd.conf ]; then
+	udhcpd /etc/udhcpd.conf
+fi
+
+exit 0

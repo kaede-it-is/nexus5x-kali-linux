@@ -1,0 +1,164 @@
+#!/bin/sh
+# Stage 1 – "early userspace". The kernel runs this as PID 1 straight out of
+# the initramfs. Real distros do the same thing (initramfs-tools, dracut,
+# Android's first-stage init): mount the API filesystems, then hand over.
+/bin/busybox mount -t proc proc /proc   # --install needs /proc/self/exe
+/bin/busybox --install -s
+mount -t sysfs    sysfs    /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+mkdir -p /dev/pts /sys/fs/pstore
+mount -t devpts   devpts   /dev/pts
+mount -t tmpfs    tmpfs    /run
+mount -t tmpfs    tmpfs    /tmp
+mount -t pstore   pstore   /sys/fs/pstore 2>/dev/null
+# sysfs does not provide /sys/kernel/config; without creating the directory
+# the configfs mount fails silently and no USB gadget can ever be created.
+mkdir -p /sys/kernel/config
+mount -t configfs configfs /sys/kernel/config 2>/dev/null
+
+# "bootmenu" (dual-boot image in the recovery partition): show the volume-key
+# menu first.  The normal boot partition still holds Android, so "Boot Android"
+# is just a reboot; Kali comes from the USB stick/SSD.
+
+# Android asks the bootloader to start Recovery through the "misc" partition
+# (struct bootloader_message at offset 0, command = "boot-recovery").  Stock
+# recovery clears it on startup; we must do the same, otherwise LK reads the
+# stale command on every reset and we would come back to this menu forever.
+part_dev() {
+	local b
+	for b in /sys/class/block/mmcblk0p*; do
+		[ -r "$b/uevent" ] || continue
+		[ "$(sed -n 's/^PARTNAME=//p' "$b/uevent")" = "$1" ] || continue
+		echo "/dev/${b##*/}"
+		return 0
+	done
+	return 1
+}
+
+misc_part() { part_dev misc; }
+
+# bcb_set <command>: replace the bootloader message.  An empty command is a
+# plain normal boot.  Only command[32] + status[32] are touched, so LK's other
+# fields (recovery args, stage) survive.
+bcb_set() {
+	local misc
+	misc=$(misc_part) || { echo "init: misc partition not found, BCB unchanged"; return 1; }
+	dd if=/dev/zero of="$misc" bs=64 count=1 conv=notrunc 2>/dev/null
+	if [ -n "${1:-}" ]; then
+		printf '%s' "$1" | dd of="$misc" bs=1 conv=notrunc 2>/dev/null
+	fi
+	sync
+	echo "init: bootloader message '${1:-}' ($misc)"
+}
+
+bcb_clear() { bcb_set ""; }
+
+KALI_MODE=
+if grep -qw bootmenu /proc/cmdline && [ ! -e /run/bootmenu.done ]; then
+	# Clear it before doing anything else: if the menu itself crashes or the
+	# user power-cycles, the next reset must go to the normal boot partition,
+	# not loop back into this recovery image.
+	bcb_clear
+	/usr/bin/bootmenu
+	CHOICE=$(cat /run/bootmenu.choice 2>/dev/null)
+	echo "init: boot menu choice: ${CHOICE:-none}"
+	case "$CHOICE" in
+	usb) KALI_MODE=usb ;;
+	mmc) KALI_MODE=mmc ;;
+	nbd)
+		/usr/share/learn/kali-nbd.sh && exec switch_root /newroot /sbin/init
+		echo "init: NBD boot failed, staying in BusyBox"
+		;;
+	android)
+		# Menu-first layout: Android lives in the recovery partition.  Write
+		# the bootloader message LK expects for a recovery boot; Android's
+		# patched init clears it again on startup.
+		if grep -qw android_on_recovery /proc/cmdline; then
+			bcb_set boot-recovery
+			sync
+			reboot -f
+		fi
+		# Android is in the normal boot partition, so LK starts it on the
+		# next reset.  kexec is only attempted when the image was built for
+		# the boot partition itself (cmdline token "kexec-android") and an
+		# unpacked Android image is present on the Kali disk; kexecing
+		# Android 3.10 from 6.12 is experimental, so the default is the
+		# predictable reset.
+		if grep -qw kexec-android /proc/cmdline &&
+			KALI_WAIT=6 KALI_MODE="${KALI_MODE:-auto}" \
+			/usr/share/learn/kali-usb.sh 2>/dev/null &&
+			[ -r /newroot/boot/android/Image ]; then
+			/usr/share/learn/boot-android.sh /newroot ||
+				echo "init: kexec failed, rebooting to Android"
+		fi
+		echo "init: booting Android in the normal boot partition"
+		sync
+		reboot -f
+		;;
+	twrp)
+		# TWRP and this menu cannot share the 32 MiB recovery partition.
+		# TWRP lives in /cache; this entry writes it over the menu and asks
+		# LK for a recovery boot.  The menu image itself stays in /cache so
+		# TWRP's "Install Image" can put it back.
+		rec=$(part_dev recovery)
+		cache=$(part_dev cache)
+		if [ -z "$rec" ] || [ -z "$cache" ]; then
+			echo "init: recovery/cache partition not found"
+		fi
+		mkdir -p /mnt/cache
+		if ! mount -t ext4 -o ro "$cache" /mnt/cache 2>/dev/null; then
+			echo "init: cannot mount /cache (TWRP not staged)"
+		fi
+		if [ ! -s /mnt/cache/twrp.img ]; then
+			echo "init: /cache/twrp.img missing; run tools/stage-twrp.sh from Android"
+			umount /mnt/cache
+		fi
+		echo "init: writing TWRP to $rec"
+		dd if=/mnt/cache/twrp.img of="$rec" bs=1M conv=fsync 2>/dev/null ||
+			echo "init: writing TWRP failed"
+		sync
+		umount /mnt/cache
+		bcb_set boot-recovery
+		sync
+		reboot -f
+		;;
+	fastboot)
+		sync
+		exec /sbin/reboot-to bootloader
+		;;
+	poweroff)
+		sync
+		poweroff -f
+		;;
+	esac
+fi
+
+# "kali=usb" (USB stick), "kali=mmc" (SD/internal partition), or "kali=auto"
+# (try any block device): boot the Kali rootfs labeled KALI_ROOT, keeping
+# Android and its data untouched.  Any failure falls through to the BusyBox
+# system below, telnet included.
+if grep -qwE 'kali=usb|kali=mmc|kali=sd|kali=auto|kali=any' /proc/cmdline; then
+	KALI_MODE=${KALI_MODE:-auto} /usr/share/learn/kali-usb.sh &&
+		exec switch_root /newroot /sbin/init
+	echo "init: no Kali disk found, staying in BusyBox"
+fi
+
+# "kali=nbd" on the kernel command line: boot the Kali rootfs that the PC
+# serves over the USB network (tools/kali/nbd-root.sh), with the phone and PC
+# connected by one USB cable. Nothing on the phone's storage is used.
+if grep -qw kali=nbd /proc/cmdline; then
+	/usr/share/learn/kali-nbd.sh && exec switch_root /newroot /sbin/init
+	echo "init: no Kali disk from the PC, staying in BusyBox"
+fi
+
+# "ubuntu=nbd" on the kernel command line: boot Ubuntu (systemd) from a disk
+# the PC serves over the USB network (tools/ubuntu/nbd-root.sh), instead of
+# this initramfs' own system. Nothing on the phone's storage is used. Any
+# failure falls through to the BusyBox system below, telnet included.
+if grep -qw ubuntu=nbd /proc/cmdline; then
+	/usr/share/learn/ubuntu-nbd.sh && exec switch_root /newroot /sbin/init
+	echo "init: no Ubuntu disk from the PC, staying in BusyBox"
+fi
+echo "init: API filesystems mounted, handing over to busybox init"
+# Stage 2 – replace ourselves (same PID 1) with a real init that reads /etc/inittab.
+exec /sbin/init

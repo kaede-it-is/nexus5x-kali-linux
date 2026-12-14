@@ -1,0 +1,33 @@
+# Example only.  NetworkManager ignores this file because it does not end in
+# .nmconnection.  Copy it to a real keyfile, change the SSID/PSK, and make it
+# mode 0600:
+#
+#   sudo install -m 0600 BULLHEAD.nmconnection.example \
+#       /etc/NetworkManager/system-connections/my-network.nmconnection
+#   sudo nmcli connection reload
+#
+# Do not commit a real PSK to the repository.
+[connection]
+id=BULLHEAD
+uuid=76b3fd49-c09a-439f-ad1d-17268643b0d4
+type=wifi
+autoconnect=true
+autoconnect-priority=100
+
+[wifi]
+mode=infrastructure
+ssid=CHANGE_ME
+powersave=2
+
+[wifi-security]
+key-mgmt=wpa-psk
+psk=CHANGE_ME
+proto=rsn
+pairwise=ccmp
+group=ccmp
+
+[ipv4]
+method=auto
+
+[ipv6]
+method=ignore

@@ -1,0 +1,11 @@
+REM Windows demo: open Notepad and type a message.
+DELAY 1200
+GUI r
+DELAY 800
+STRING notepad
+ENTER
+DELAY 1500
+STRING BadUSB: hello from the Nexus 5X
+ENTER
+STRING This keyboard was a phone.
+ENTER

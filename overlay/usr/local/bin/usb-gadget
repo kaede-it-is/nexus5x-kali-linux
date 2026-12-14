@@ -1,0 +1,189 @@
+#!/bin/bash
+# Configure the Nexus 5X's USB-C port as a USB *device* and expose one or
+# more ConfigFS gadget functions. This is the device-side attack surface:
+# a BadUSB keyboard (see badusb), a USB NIC (RNDIS/ECM/NCM), a USB disk, or a
+# serial port. The DWC3 controller and every function used here are built into
+# the bullhead kernel.
+#
+#   usb-gadget status
+#   usb-gadget hid                 # /dev/hidg0 (keyboard)
+#   usb-gadget net [rndis|ecm|ncm] # usb0, 172.16.42.1/24
+#   usb-gadget storage FILE [ro]   # a file as a USB mass-storage disk
+#   usb-gadget serial              # /dev/ttyGS0
+#   usb-gadget stop                # remove the gadget
+set -euo pipefail
+
+CFG=/sys/kernel/config
+G=$CFG/usb_gadget/bullhead
+UDC_DIR=/sys/class/udc
+
+die() { echo "usb-gadget: $*" >&2; exit 1; }
+need_root() { [ "$(id -u)" -eq 0 ] || die "run as root"; }
+
+mount_configfs() {
+	mkdir -p "$CFG"
+	mountpoint -q "$CFG" || mount -t configfs none "$CFG"
+}
+
+# Put the Type-C port into peripheral/device mode. Depending on how the FUSB301
+# negotiated the cable this is either the typec class attribute, a
+# usb_role_switch, or already done by the controller.
+to_device_mode() {
+	if [ -w /sys/class/typec/port0/data_role ]; then
+		echo device >/sys/class/typec/port0/data_role 2>/dev/null || true
+	fi
+	for r in /sys/class/usb_role/*/role; do
+		[ -w "$r" ] && echo device >"$r" 2>/dev/null || true
+	done
+}
+
+udc_name() {
+	local u
+	for u in "$UDC_DIR"/*; do
+		[ -e "$u" ] || continue
+		basename "$u"
+		return 0
+	done
+	return 1
+}
+
+bind_udc() {
+	local udc
+	to_device_mode
+	udc=$(udc_name) || die "no UDC: is the cable connected to a host? (typec role: $(cat /sys/class/typec/port0/data_role 2>/dev/null || echo n/a))"
+	echo "$udc" >"$G/UDC"
+	echo "usb-gadget: bound to $udc"
+}
+
+cleanup_gadget() {
+	[ -d "$G" ] || return 0
+	echo "" >"$G/UDC" 2>/dev/null || true
+	find "$G/configs" -type l -delete 2>/dev/null || true
+	for f in "$G"/functions/*; do
+		[ -e "$f" ] || continue
+		rmdir "$f" 2>/dev/null || true
+	done
+	rmdir "$G"/configs/* "$G" 2>/dev/null || true
+}
+
+make_base() {
+	cleanup_gadget
+	mkdir -p "$G"
+	echo 0x1d6b >"$G/idVendor"   # Linux Foundation
+	echo 0x0104 >"$G/idProduct"   # Multifunction Composite Gadget
+	echo 0x0100 >"$G/bcdDevice"
+	echo 0x0200 >"$G/bcdUSB"
+	mkdir -p "$G/strings/0x409"
+	echo "bullhead" >"$G/strings/0x409/serialnumber"
+	echo "LG" >"$G/strings/0x409/manufacturer"
+	echo "Nexus 5X" >"$G/strings/0x409/product"
+	mkdir -p "$G/configs/c.1/strings/0x409"
+	echo "bullhead" >"$G/configs/c.1/strings/0x409/configuration"
+	echo 250 >"$G/configs/c.1/MaxPower"
+}
+
+cmd_status() {
+	echo "typec data_role: $(cat /sys/class/typec/port0/data_role 2>/dev/null || echo n/a)"
+	echo "UDC: $(udc_name 2>/dev/null || echo none)"
+	if [ -d "$G" ]; then
+		echo "gadget: configured (UDC=$(cat "$G/UDC" 2>/dev/null))"
+		ls "$G/functions" 2>/dev/null | sed 's/^/  function: /'
+	else
+		echo "gadget: not configured"
+	fi
+	ip -br link show usb0 2>/dev/null || true
+}
+
+cmd_stop() {
+	need_root
+	cleanup_gadget
+	echo "usb-gadget: stopped"
+}
+
+cmd_hid() {
+	need_root
+	mount_configfs
+	make_base
+	mkdir -p "$G/functions/hid.usb0"
+	echo 1 >"$G/functions/hid.usb0/protocol"      # keyboard
+	echo 1 >"$G/functions/hid.usb0/subclass"      # boot interface
+	echo 8 >"$G/functions/hid.usb0/report_length"
+	# Standard boot-keyboard report: 8 modifier bits + reserved + 6 keycodes.
+	printf '\x05\x01\x09\x06\xa1\x01\x05\x07\x19\xe0\x29\xe7\x15\x00\x25\x01\x75\x01\x95\x08\x81\x02\x95\x01\x75\x08\x81\x01\x95\x06\x75\x08\x15\x00\x25\x65\x05\x07\x19\x00\x29\x65\x81\x00\xc0' \
+		>"$G/functions/hid.usb0/report_desc"
+	ln -s "$G/functions/hid.usb0" "$G/configs/c.1/"
+	bind_udc
+	sleep 1
+	[ -e /dev/hidg0 ] || die "/dev/hidg0 did not appear"
+	echo "usb-gadget: HID keyboard ready at /dev/hidg0"
+}
+
+cmd_net() {
+	local mode=${1:-rndis} f
+	need_root
+	mount_configfs
+	make_base
+	case "$mode" in
+	rndis)
+		mkdir -p "$G/functions/rndis.usb0"
+		f=$G/functions/rndis.usb0
+		;;
+	ecm)
+		mkdir -p "$G/functions/ecm.usb0"
+		f=$G/functions/ecm.usb0
+		;;
+	ncm)
+		mkdir -p "$G/functions/ncm.usb0"
+		f=$G/functions/ncm.usb0
+		;;
+	*) die "unknown net mode $mode (rndis|ecm|ncm)" ;;
+	esac
+	# A locally-administered host address; the phone is 172.16.42.1.
+	echo "02:00:00:00:42:01" >"$f/dev_addr" 2>/dev/null || true
+	echo "02:00:00:00:42:02" >"$f/host_addr" 2>/dev/null || true
+	ln -s "$f" "$G/configs/c.1/"
+	bind_udc
+	sleep 1
+	ip link set usb0 up 2>/dev/null || true
+	ip addr replace 172.16.42.1/24 dev usb0 2>/dev/null || true
+	echo "usb-gadget: $mode up, phone is 172.16.42.1/24 on usb0"
+	echo "  serve DHCP/DNS:  dnsmasq --interface=usb0 --dhcp-range=172.16.42.10,172.16.42.100,12h"
+}
+
+cmd_storage() {
+	local file=${1:-} ro=${2:-}
+	[ -n "$file" ] || die "usage: usb-gadget storage FILE [ro]"
+	[ -f "$file" ] || die "$file does not exist"
+	need_root
+	mount_configfs
+	make_base
+	mkdir -p "$G/functions/mass_storage.0"
+	echo "$file" >"$G/functions/mass_storage.0/lun.0/file"
+	[ "$ro" = ro ] && echo 1 >"$G/functions/mass_storage.0/lun.0/ro"
+	echo 0 >"$G/functions/mass_storage.0/lun.0/cdrom" 2>/dev/null || true
+	ln -s "$G/functions/mass_storage.0" "$G/configs/c.1/"
+	bind_udc
+	echo "usb-gadget: mass storage $file${ro:+ (read-only)}"
+}
+
+cmd_serial() {
+	need_root
+	mount_configfs
+	make_base
+	mkdir -p "$G/functions/acm.usb0"
+	ln -s "$G/functions/acm.usb0" "$G/configs/c.1/"
+	bind_udc
+	sleep 1
+	echo "usb-gadget: serial ready at /dev/ttyGS0"
+	echo "  listen:  picocom -b 115200 /dev/ttyGS0"
+}
+
+case "${1:-}" in
+status) cmd_status ;;
+stop|down) cmd_stop ;;
+hid) shift; cmd_hid "$@" ;;
+net) shift; cmd_net "$@" ;;
+storage) shift; cmd_storage "$@" ;;
+serial) shift; cmd_serial "$@" ;;
+*) sed -n '2,20p' "$0"; exit 2 ;;
+esac

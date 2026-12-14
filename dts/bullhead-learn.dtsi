@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <dt-bindings/clock/qcom,mmcc-msm8994.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
+
+/ {
+	chosen {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/* LK leaves the splash screen running here (cont_splash_mem). */
+		framebuffer0: framebuffer@3400000 {
+			compatible = "simple-framebuffer";
+			reg = <0 0x3400000 0 (1080 * 1920 * 3)>;
+			width = <1080>;
+			height = <1920>;
+			stride = <(1080 * 3)>;
+			format = "r8g8b8";
+			/* keep the display pipeline alive: there is no panel driver */
+			clocks = <&mmcc MDSS_AHB_CLK>,
+				 <&mmcc MDSS_AXI_CLK>,
+				 <&mmcc MDSS_VSYNC_CLK>,
+				 <&mmcc MDSS_MDP_CLK>,
+				 <&mmcc MDSS_BYTE0_CLK>,
+				 <&mmcc MDSS_PCLK0_CLK>,
+				 <&mmcc MDSS_ESC0_CLK>;
+			power-domains = <&mmcc MDSS_GDSC>;
+		};
+	};
+};
+
+/*
+ * Volume keys, verified against the stock Android input bitmaps:
+ *   qpnp_pon: KEY=18000000000000 -> KEY_VOLUMEUP (115) + KEY_POWER (116)
+ *   gpio-keys: KEY=4000000000000 -> KEY_VOLUMEDOWN (114)
+ * So the PMIC "resin" line is volume-up, and PM8994 GPIO 3 is volume-down
+ * (which is why the downstream node is misleadingly labelled "vol_up" but
+ * uses code 114).
+ */
+&pm8994_resin {
+	linux,code = <KEY_VOLUMEUP>;
+	status = "okay";
+};
+
+&pm8994_gpios {
+	vol_down_pin: vol-down-state {
+		pinconf {
+			pins = "gpio3";
+			function = "normal";
+			input-enable;
+			bias-pull-up;
+			qcom,drive-strength = <PMIC_GPIO_STRENGTH_NO>;
+			power-source = <PM8994_GPIO_S4>;	/* 1.8 V */
+		};
+	};
+};
+
+/ {
+	gpio-keys {
+		compatible = "gpio-keys";
+		pinctrl-names = "default";
+		pinctrl-0 = <&vol_down_pin>;
+
+		vol-down {
+			label = "Volume Down";
+			gpios = <&pm8994_gpios 3 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_VOLUMEDOWN>;
+			debounce-interval = <15>;
+			wakeup-source;
+		};
+	};
+};
+
+/*
+ * The PMI8994 fuel gauge keeps counting on its own.  State of charge comes
+ * from the SOC peripheral at 0x4000; voltage, current and temperature come
+ * from the memory interface at 0x4400 in SPMI USID 2 (pmi8994).  The
+ * mem-avail interrupt (peripheral 0x44, IRQ 0) is the SRAM grant handshake:
+ * without it the gauge never grants access and every SRAM read times out.
+ */
+&spmi_bus {
+	pmic@2 {
+		fuel-gauge@4400 {
+			compatible = "qcom,pmi8994-fg";
+			reg = <0x4400>;
+			interrupts = <0x2 0x44 0x0 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "mem-avail";
+		};
+	};
+};
+
+/*
+ * Reboot reasons for LK (aboot), as the LG 3.10 kernel stores them in the PMIC
+ * (qpnp_pon_set_restart_reason): reason r becomes ((r & 7) << 4) | (r >> 3),
+ * written to SOFT_RB_SPARE bits 7:1. bootloader (2) -> 0x40, recovery (1) ->
+ * 0x20. qcom-pon writes magic << 2 to bits 7:2, hence 0x10 and 0x8.
+ */
+&pm8994_pon {
+	mode-bootloader = <0x10>;
+	mode-recovery = <0x8>;
+};
