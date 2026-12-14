@@ -25,20 +25,33 @@ Tested hardware: Nexus 5X `rev_1.0` (LGH791), bootloader `BHZ32c`, Android
 
 ## Screenshots
 
-| Kali with Phosh on the phone | Console on the panel |
-|:---:|:---:|
-| <img src="screenshots/kali-phosh-home.png" width="280"> | <img src="screenshots/shell.png" width="280"> |
+### Kali on the phone
 
-| Kernel status screen | CPU information |
+| Phosh app grid | `fastfetch` |
 |:---:|:---:|
-| <img src="screenshots/status.png" width="280"> | <img src="screenshots/cpuinfo.png" width="280"> |
+| <img src="screenshots/kali-apps.png" width="280"> | <img src="screenshots/kali-fastfetch.png" width="280"> |
 
-| All six cores in `top` | `touchtest`, two fingers |
+| System monitor: CPU, memory, network, disk | Wireshark capture interfaces |
 |:---:|:---:|
-| <img src="screenshots/top.png" width="280"> | <img src="screenshots/touchtest.png" width="280"> |
+| <img src="screenshots/kali-system-monitor.png" width="280"> | <img src="screenshots/kali-wireshark.png" width="280"> |
 
-The screenshots are read straight from the phone's framebuffer. The status
-trace is a harmless backlight-driver warning.
+### Kernel and hardware bring-up
+
+| Console on the panel | Kernel status screen |
+|:---:|:---:|
+| <img src="screenshots/shell.png" width="280"> | <img src="screenshots/status.png" width="280"> |
+
+| CPU information | All six cores in `top` |
+|:---:|:---:|
+| <img src="screenshots/cpuinfo.png" width="280"> | <img src="screenshots/top.png" width="280"> |
+
+| `touchtest`, two fingers |
+|:---:|
+| <img src="screenshots/touchtest.png" width="280"> |
+
+The console screenshots are read from the phone's framebuffer; the Kali
+screenshots are from Phosh running on the device. The status trace is a
+harmless backlight-driver warning.
 
 ## What works
 
