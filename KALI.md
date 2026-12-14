@@ -763,6 +763,34 @@ cat kali-rootfs.img.zst.part* | zstd -dc |
 Then `fastboot boot out/boot-kali-rev-10.img` and swap the cable for the
 medium as described above.
 
+### Boot the root filesystem from the PC (NBD)
+
+The phone can also use a Kali image that stays on the PC. The `kali=nbd` boot
+forces the USB-C port into peripheral mode, starts the NCM gadget (phone
+`172.16.42.1`, PC `172.16.42.2`) and mounts the PC's `qemu-nbd` export as
+`/dev/nbd0`. No stick and no cable swap are needed.
+
+On the PC:
+
+```sh
+# a bare ext4 image, not a partitioned disk image
+sudo ./scripts/make-kali-usb.sh --image out/kali.img --size 12G
+
+# serve it; default image is out/kali-bullhead.img, no root needed
+./tools/kali/nbd-root.sh out/kali.img
+```
+
+The script exports `kali` on `172.16.42.2:10809`, listens only on the USB
+network and waits for the phone. It must keep running for the whole boot: it
+is the phone's root disk. Add `--overlay` to write to
+`out/kali-nbd-overlay.qcow2` instead of the image (the overlay is recreated on
+each run), which is useful for testing.
+
+Then boot `out/boot-kali-rev-10-nbd.img`, or choose **Kali Linux over the USB
+cable (NBD)** in the menu. The initramfs waits up to 10 minutes for the export
+and mounts it read-write, so changes persist in the image. If the USB link
+drops or the server stops, the running system loses its root filesystem.
+
 ### Optional: flash Kali into the phone's internal storage
 
 This is **destructive to Android's user data** and is not the default. It

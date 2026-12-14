@@ -91,7 +91,8 @@ matching `-keep` image, which leaves the panel state the bootloader set up.
 - LG Nexus 5X (`bullhead`), bootloader unlocked.
 - A Linux PC with `adb` and `fastboot`.
 - A USB-C data cable.
-- A USB stick/SSD, or an SD card in a USB-C reader, for the Kali root.
+- A USB stick/SSD, or an SD card in a USB-C reader, for the Kali root — or a
+  raw Kali image on the PC for the NBD boot described below.
 - A USB-C OTG adapter. A powered USB-C hub is recommended so the Kali medium
   and an external Wi-Fi adapter (or keyboard) can be connected at the same
   time. The phone has **no microSD slot** and only one USB-C port.
@@ -248,6 +249,57 @@ cat kali-rootfs.img.zst.part* | zstd -dc |
 ```
 
 See [PUBLISHING.md](PUBLISHING.md) for the release and secret-audit procedure.
+
+### Boot Kali from the PC over USB (NBD)
+
+Instead of a stick, the Kali root filesystem can stay on the PC and be served
+to the phone over the same USB cable. The phone boots a small initramfs, brings
+up its USB network gadget and mounts the PC's image as `/dev/nbd0`. Nothing on
+the phone's storage is used, and the cable never has to be swapped for an OTG
+adapter: the phone and the PC stay connected.
+
+This needs a bare ext4 Kali image on the PC (the filesystem itself, not a
+partitioned disk image):
+
+```sh
+sudo ./scripts/make-kali-usb.sh --image out/kali.img --size 12G
+```
+
+Install `qemu-nbd` on the PC and start the server:
+
+```sh
+sudo apt install qemu-utils        # Debian-based distributions
+./tools/kali/nbd-root.sh out/kali.img
+```
+
+Without an argument the script serves `out/kali-bullhead.img`. It exports the
+image as `kali` on `172.16.42.2:10809`, listens only on the phone's USB
+network, and waits for the phone to appear. Keep it running while Kali is
+running: it is the phone's root disk.
+
+Boot the NBD image with the cable still connected:
+
+```sh
+fastboot boot out/boot-kali-rev-10-nbd.img
+```
+
+Or choose **Kali over the USB cable (NBD)** in the dual-boot menu. The phone is
+`172.16.42.1` and gives the PC `172.16.42.2`; `nbd-client` mounts the export
+read-write, so changes made on the phone are written back to the image.
+
+To test an image without modifying it, add `--overlay`:
+
+```sh
+./tools/kali/nbd-root.sh out/kali.img --overlay
+```
+
+Writes then go to `out/kali-nbd-overlay.qcow2`, which is recreated on every
+run.
+
+NBD is slower than a USB stick because it runs over USB 2.0 and a userspace
+server. It is still useful when no medium is at hand, or when debugging a new
+rootfs: if the root disk disappears, the phone is left with a dead root
+filesystem, so keep the PC connected and the script running.
 
 ## 3. Dual boot with Android
 
